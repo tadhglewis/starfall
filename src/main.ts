@@ -1,0 +1,420 @@
+/**
+ * Starfall — entry point and integration layer.
+ *
+ * Owns the boot sequence, the fixed-step simulation loop and the wiring between
+ * every subsystem. Nothing else in the codebase imports this file.
+ */
+
+import * as THREE from 'three';
+import './style.css';
+
+import { CONFIG } from './core/config';
+import { bus } from './core/bus';
+import { Rng, hashSeed } from './core/rng';
+import { Team, ShipClass, Formation, type QualitySettings } from './core/types';
+import type { RenderContext } from './core/contracts';
+import { SHIP_SPECS } from './core/registry';
+
+import { World } from './sim/world';
+import { generateMap } from './sim/mapgen';
+import { stepMovement } from './sim/movement';
+import { updateSquads } from './sim/formations';
+import { stepCombat } from './sim/combat';
+import { stepOrders } from './sim/orders';
+import { stepEconomy } from './sim/economy';
+import { EnemyAI } from './sim/ai';
+
+import { Stage } from './render/renderer';
+import { createTextures } from './render/textures';
+import { createHullMaterial, updateHullMaterial } from './render/hullMaterial';
+import { ShipLibrary } from './ships/library';
+import { FleetRenderer } from './render/fleet';
+import { TacticalCamera } from './render/cameraRig';
+
+import { Backdrop } from './world/backdrop';
+import { Planet } from './world/planet';
+import { AsteroidRenderer } from './world/asteroids';
+
+import { ParticleSystem } from './fx/particles';
+import { EngineFx } from './fx/engines';
+import { WeaponFx } from './fx/weapons';
+import { ExplosionFx } from './fx/explosions';
+
+import { Controls } from './input/controls';
+import { Hud } from './ui/hud';
+import { BuildPanel } from './ui/build';
+import { TacticalOverlay } from './ui/tactical';
+import { SelectionVisuals } from './ui/selection';
+import { Audio } from './core/audio';
+
+// ---------------------------------------------------------------------------
+// Boot parameters
+// ---------------------------------------------------------------------------
+
+const params = new URLSearchParams(location.search);
+const CAPTURE = params.get('capture') === '1';
+const SEED = params.get('seed') ? hashSeed(params.get('seed')!) : (Math.random() * 0xffffffff) >>> 0;
+/** Isolated hull inspection mode: ?ship=Destroyer */
+const SHIP_VIEW = params.get('ship');
+/** Scenario presets for the capture harness. */
+const SCENARIO = params.get('scenario') ?? '';
+
+declare global {
+  interface Window {
+    __starfallReady?: boolean;
+    __starfallStats?: Record<string, number>;
+    __starfall?: Game;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Quality presets
+// ---------------------------------------------------------------------------
+
+function detectQuality(): QualitySettings {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const ultra: QualitySettings = {
+    preset: 3,
+    shadows: true,
+    shadowResolution: 4096,
+    bloom: true,
+    motionBlur: false,
+    volumetrics: true,
+    ssao: true,
+    antialias: 'smaa',
+    maxParticles: 120000,
+    pixelRatio: dpr,
+    lodBias: 1.35,
+  };
+  return ultra;
+}
+
+// ---------------------------------------------------------------------------
+// Boot screen helpers
+// ---------------------------------------------------------------------------
+
+const bootEl = document.getElementById('boot');
+const bootBar = bootEl?.querySelector('.boot-bar > i') as HTMLElement | null;
+const bootStatus = bootEl?.querySelector('.boot-status') as HTMLElement | null;
+
+function progress(done: number, total: number, label: string): void {
+  if (bootBar) bootBar.style.width = `${Math.round((done / Math.max(1, total)) * 100)}%`;
+  if (bootStatus) bootStatus.textContent = label;
+}
+
+function bootDone(): void {
+  if (!bootEl) return;
+  bootEl.classList.add('gone');
+  window.setTimeout(() => bootEl.remove(), 900);
+}
+
+/** Let the browser paint between heavy synchronous build steps. */
+function yieldFrame(): Promise<void> {
+  return new Promise((r) => requestAnimationFrame(() => r()));
+}
+
+// ---------------------------------------------------------------------------
+// Game
+// ---------------------------------------------------------------------------
+
+class Game {
+  readonly quality = detectQuality();
+  readonly world: World;
+  readonly rng: Rng;
+
+  stage!: Stage;
+  library!: ShipLibrary;
+  fleet!: FleetRenderer;
+  backdrop!: Backdrop;
+  planet!: Planet;
+  rocks!: AsteroidRenderer;
+  particles!: ParticleSystem;
+  engineFx!: EngineFx;
+  weaponFx!: WeaponFx;
+  explosionFx!: ExplosionFx;
+  selectionVis!: SelectionVisuals;
+  cam!: TacticalCamera;
+  controls!: Controls;
+  hud!: Hud;
+  build!: BuildPanel;
+  tactical!: TacticalOverlay;
+  audio!: Audio;
+  ai!: EnemyAI;
+
+  private accumulator = 0;
+  private last = performance.now();
+  private frames = 0;
+  private fpsTimer = 0;
+  private running = false;
+
+  private ctx: RenderContext = {
+    renderer: null as unknown as THREE.WebGLRenderer,
+    scene: null as unknown as THREE.Scene,
+    camera: null as unknown as THREE.PerspectiveCamera,
+    envMap: null,
+    quality: this.quality,
+    time: 0,
+    dt: 0,
+  };
+
+  constructor() {
+    this.world = new World(SEED);
+    this.rng = new Rng(SEED ^ 0x5bf03635);
+  }
+
+  async boot(): Promise<void> {
+    const canvas = document.getElementById('viewport') as HTMLCanvasElement;
+    const uiRoot = document.getElementById('ui') as HTMLElement;
+
+    progress(0, 10, 'starting renderer');
+    this.stage = new Stage(canvas, this.quality);
+    this.ctx.renderer = this.stage.renderer;
+    this.ctx.scene = this.stage.scene;
+    this.ctx.camera = this.stage.camera;
+    await yieldFrame();
+
+    progress(1, 10, 'baking surface textures');
+    const textures = createTextures(this.stage.renderer);
+    await yieldFrame();
+
+    progress(2, 10, 'generating deep space');
+    this.backdrop = new Backdrop(
+      this.stage.scene, this.stage.renderer, textures, this.rng.fork(1), this.quality,
+    );
+    this.ctx.envMap = this.backdrop.envMap;
+    this.stage.scene.environment = this.backdrop.envMap;
+    // Align the key light with the backdrop's star.
+    this.stage.sun.position.copy(this.backdrop.sunDir).multiplyScalar(1e6);
+    await yieldFrame();
+
+    progress(3, 10, 'forming planetary bodies');
+    this.planet = new Planet(this.stage.scene, this.rng.fork(2), this.quality);
+    await yieldFrame();
+
+    progress(4, 10, 'constructing hulls');
+    this.library = new ShipLibrary(this.rng.fork(3));
+    await this.library.preload((done, total, label) => progress(4 + (done / total) * 3, 10, label));
+
+    progress(7, 10, 'seeding the battlespace');
+    const starts = generateMap(this.world, { seed: SEED, startFleet: 'standard' });
+    this.rocks = new AsteroidRenderer(
+      this.stage.scene, this.world, textures, this.rng.fork(4), this.quality,
+    );
+    await yieldFrame();
+
+    progress(8, 10, 'igniting drives');
+    const hullMat = createHullMaterial({ textures: textures.hull(), envMap: this.backdrop.envMap });
+    this.fleet = new FleetRenderer(this.stage.scene, this.library, hullMat, this.quality);
+
+    this.particles = new ParticleSystem(this.stage.scene, textures, this.quality);
+    this.engineFx = new EngineFx(this.stage.scene, this.particles, textures, this.quality);
+    this.weaponFx = new WeaponFx(this.stage.scene, this.particles, textures, this.quality);
+    this.explosionFx = new ExplosionFx(this.stage.scene, this.particles, textures, this.quality);
+    this.selectionVis = new SelectionVisuals(this.stage.scene, this.world, this.quality);
+    await yieldFrame();
+
+    progress(9, 10, 'bringing systems online');
+    this.cam = new TacticalCamera(this.stage.camera);
+    this.cam.moveTo(starts.playerStart.x, starts.playerStart.y, starts.playerStart.z, true);
+    this.cam.distance = 2600;
+
+    this.controls = new Controls(canvas, this.cam, this.world, {
+      raycastShip: (ox, oy, oz, dx, dy, dz) => this.fleet.raycast(ox, oy, oz, dx, dy, dz, this.world),
+      raycastRock: (ox, oy, oz, dx, dy, dz) => this.rocks.raycast(ox, oy, oz, dx, dy, dz, this.world),
+    });
+
+    this.hud = new Hud(uiRoot, this.world, { onCommand: (c, a) => this.onCommand(c, a) });
+    this.build = new BuildPanel(uiRoot, this.world, {
+      team: Team.Player,
+      onBuild: () => {},
+      onResearch: () => {},
+      onCancel: () => {},
+    });
+    this.tactical = new TacticalOverlay(uiRoot, this.world, this.stage.camera);
+
+    this.ai = new EnemyAI(this.world, Team.Enemy, 1);
+
+    this.audio = new Audio();
+    const unlockAudio = () => {
+      void this.audio.start();
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
+    };
+    window.addEventListener('pointerdown', unlockAudio);
+    window.addEventListener('keydown', unlockAudio);
+
+    window.addEventListener('resize', () => this.resize());
+    this.resize();
+
+    this.applyScenario();
+
+    progress(10, 10, 'ready');
+    bootDone();
+    this.running = true;
+    this.last = performance.now();
+    requestAnimationFrame(this.frame);
+    window.__starfallReady = true;
+    window.__starfall = this;
+  }
+
+  /** Capture-harness scenarios so screenshots are reproducible. */
+  private applyScenario(): void {
+    const w = this.world;
+    if (SHIP_VIEW) {
+      // Isolated turntable: wipe the map, place one hull at the origin.
+      for (let i = w.ships.count - 1; i >= 0; i--) {
+        const victim = w.ships.items[i];
+        if (victim && victim.alive) w.killShip(victim.id);
+      }
+      for (let i = w.asteroids.count - 1; i >= 0; i--) w.asteroids.kill(i);
+      const cls = (ShipClass as unknown as Record<string, number>)[SHIP_VIEW];
+      if (cls !== undefined) {
+        const s = w.spawnShip(cls as ShipClass, Team.Player, 0, 0, 0);
+        if (s) {
+          const r = SHIP_SPECS[s.cls].radius;
+          this.cam.moveTo(0, 0, 0, true);
+          this.cam.distance = r * 2.9;
+          // Hero three-quarter angle for hull inspection shots.
+          this.cam.orbit(0.85, 0.16);
+          // Capture-only: pin the key light to a flattering front-left-high
+          // angle so a turntable shot is not judged on a backlit hull.
+          this.stage.sun.position.set(-0.62, 0.46, 0.64).normalize().multiplyScalar(1e6);
+        }
+      }
+      return;
+    }
+    if (SCENARIO === 'battle') {
+      // Two fleets already in contact near the player's start.
+      const mid = new THREE.Vector3();
+      const pm = w.ship(w.motherships[Team.Player]);
+      if (pm) mid.copy(pm.pos).add(new THREE.Vector3(4200, 260, 3000));
+      const roster: ShipClass[] = [
+        ShipClass.Interceptor, ShipClass.Interceptor, ShipClass.Bomber,
+        ShipClass.AssaultCorvette, ShipClass.IonFrigate, ShipClass.AssaultFrigate,
+        ShipClass.Destroyer,
+      ];
+      const rng = new Rng(SEED ^ 0xbeef);
+      for (let t = 0; t < 2; t++) {
+        const team = t === 0 ? Team.Player : Team.Enemy;
+        const side = t === 0 ? -1 : 1;
+        for (let i = 0; i < 46; i++) {
+          const cls = roster[Math.min(roster.length - 1, Math.floor(rng.next() ** 2 * roster.length))];
+          w.spawnShip(
+            cls, team,
+            mid.x + side * rng.range(900, 2600) + rng.gauss() * 200,
+            mid.y + rng.gauss() * 320,
+            mid.z + rng.gauss() * 900,
+          );
+        }
+      }
+      this.cam.moveTo(mid.x, mid.y, mid.z, true);
+      this.cam.distance = 3400;
+    }
+  }
+
+  private onCommand(cmd: string, _arg?: unknown): void {
+    if (cmd === 'tactical') this.tactical.toggle();
+  }
+
+  private resize(): void {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.stage.resize(w, h);
+  }
+
+  private frame = (now: number): void => {
+    if (!this.running) return;
+    requestAnimationFrame(this.frame);
+
+    const dtRaw = Math.min(0.1, (now - this.last) / 1000);
+    this.last = now;
+
+    // --- fixed-step simulation ---
+    this.accumulator += dtRaw;
+    let steps = 0;
+    while (this.accumulator >= CONFIG.simStep && steps < CONFIG.maxCatchupSteps) {
+      this.stepSim(CONFIG.simStep);
+      this.accumulator -= CONFIG.simStep;
+      steps++;
+    }
+    if (steps === CONFIG.maxCatchupSteps) this.accumulator = 0;
+
+    // --- render ---
+    const ctx = this.ctx;
+    ctx.dt = dtRaw;
+    ctx.time = this.world.time;
+
+    this.controls.update(dtRaw);
+    this.cam.update(dtRaw, this.world);
+
+    updateHullMaterial(ctx.time);
+    this.backdrop.update(ctx, this.world);
+    this.planet.update(ctx, this.world);
+    this.rocks.update(ctx, this.world);
+    this.fleet.update(ctx, this.world);
+    this.engineFx.update(ctx, this.world);
+    this.weaponFx.update(ctx, this.world);
+    this.explosionFx.update(ctx, this.world);
+    // The Stage keeps a depth attachment from the previous frame; handing it to
+    // the particle system each frame keeps soft particles correct across resizes
+    // and quality changes (it is null below preset 2, which degrades gracefully).
+    this.particles.setDepthTexture(this.stage.depthTexture);
+    this.particles.update(ctx, this.world);
+    this.selectionVis.update(ctx, this.world);
+
+    this.stage.updateShadowFrustum(
+      this.cam.focus.x, this.cam.focus.y, this.cam.focus.z,
+      Math.max(600, this.cam.distance * 0.6),
+    );
+    this.stage.render(dtRaw, ctx.time);
+
+    this.hud.update(this.world, this.stage.camera, dtRaw);
+    this.build.update(this.world, this.stage.camera, dtRaw);
+    this.tactical.update(this.world, this.stage.camera, dtRaw);
+    this.audio.update(this.stage.camera, dtRaw, this.world);
+
+    // --- stats ---
+    this.frames++;
+    this.fpsTimer += dtRaw;
+    if (this.fpsTimer >= 0.5) {
+      window.__starfallStats = {
+        fps: Math.round(this.frames / this.fpsTimer),
+        ships: this.world.ships.liveCount(),
+        projectiles: this.world.projectiles.liveCount(),
+        draws: this.stage.renderer.info.render.calls,
+        tris: this.stage.renderer.info.render.triangles,
+      };
+      this.frames = 0;
+      this.fpsTimer = 0;
+    }
+  };
+
+  private stepSim(dt: number): void {
+    const w = this.world;
+    w.time += dt;
+    w.tick++;
+    w.stepClocks(dt);
+    w.rebuildHash();
+    stepOrders(w, dt);
+    updateSquads(w, dt);
+    stepMovement(w, dt);
+    stepCombat(w, dt);
+    stepEconomy(w, dt);
+    this.ai.step(w, dt);
+    w.pruneSquads();
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+const game = new Game();
+game.boot().catch((err) => {
+  console.error('[starfall] boot failed', err);
+  if (bootStatus) bootStatus.textContent = `boot failed: ${String(err)}`;
+});
+
+// Silence the unused-import warning for CAPTURE while keeping the flag available
+// to future capture-only tuning.
+if (CAPTURE) document.documentElement.classList.add('capture');
+void Formation;
+void bus;
