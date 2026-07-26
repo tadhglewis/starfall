@@ -64,6 +64,26 @@
  *   - `hull().tileMetres` is the world size of one tile of the coarse plate
  *     layer. `hullMaterial` derives its fine (rivet) layer from it, so changing
  *     `HULL_TILE_METRES` rescales both layers coherently.
+ *
+ * ---------------------------------------------------------------------------
+ * THE THREE DETAIL TIERS  (critique round 1, "surface", blocker)
+ * ---------------------------------------------------------------------------
+ * The review found the detail hierarchy topping out at 6 m: on a 2.1 km hull
+ * framed to fill the screen the plate tile is 1/350th of the ship, so it mips
+ * and footprint-fades to nothing and the hull collapses to flat albedo plus
+ * dither ("diagonal burlap weave"). NOTHING was authored between 6 m and the
+ * whole ship. There are now three tiers, and every hull pixel is covered by at
+ * least one of them at every distance:
+ *
+ *   MACRO   ~48 m   `macro` + `macroNormal`. Structural bay seams, armour-belt
+ *                   slabs, big raised deck plates, recessed service trenches
+ *                   with transverse frames. NEVER footprint-faded — this tier
+ *                   is what carries a capital at hero framing AND at fleet
+ *                   range, and it is the tier the eye counts to judge length.
+ *   COARSE  6 m     `detail` + `surface` + `normal`. Hull plating, hatches,
+ *                   vents, grime. Faded out once one pixel covers a plate.
+ *   FINE    0.96 m  the same maps re-tiled. Rivets and weld beads. Faded out
+ *                   first; a close-up luxury only.
  */
 
 import * as THREE from 'three';
@@ -88,11 +108,52 @@ import type { QualitySettings } from '../core/types';
  */
 const HULL_TILE_METRES = 6.0;
 
+/**
+ * World size of one tile of the MACRO structural layer, in metres.
+ *
+ * 48 m puts the smallest macro feature (a 5 m armour block, a 2.7 m service
+ * trench) at roughly 1/400th of a Mothership and 1/60th of a Destroyer, which
+ * is the band a Homeworld capital reads in: you can count trenches and frames
+ * down the length of the hull and get an honest sense of kilometres. Below
+ * ~30 m the tier stops doing distance work; above ~70 m a frigate only sees
+ * one block and goes flat again.
+ */
+const MACRO_TILE_METRES = 48.0;
+
+/**
+ * MEAN of the baked surface-map roughness channel (`surface.r`).
+ *
+ * CRITIQUE ROUND 2 (lighting/surface, blocker, raised by two reviewers):
+ * *"widen the plate roughness spread ... and bias the surface bake's roughness
+ * channel mean from 0.55 down to 0.35 in textures.ts so most plate is
+ * semi-gloss"*. The bake used to be centred on 0.5 because `hullMaterial`
+ * read the channel as a signed offset around a hard-coded 0.5 and would
+ * otherwise silently change every hull's finish.
+ *
+ * The mean is now a DOCUMENTED CONSTANT ON BOTH SIDES instead — this value
+ * MUST equal `SURFACE_ROUGH_MEAN` in `src/render/hullMaterial.ts` — which
+ * frees the bake to carry a real gloss bias while the shader still reads a
+ * clean signed offset. 0.38 rather than the requested 0.35 because the base
+ * roughness came down to 0.30 at the same time (a hull cannot be biased twice
+ * for the same reason without arriving at a mirror), and because grooves,
+ * vents and grime push the realised mean back up by ~0.03.
+ */
+export const SURFACE_ROUGH_MEAN = 0.38;
+
 /** Baked hull map resolution per quality preset (0 = low .. 3 = ultra). */
 const HULL_SIZE_BY_PRESET: readonly number[] = [1024, 2048, 2048, 2048];
 
+/**
+ * Macro map resolution. The tier's smallest feature is a 0.26 m seam, so at
+ * 1024² over a 48 m tile (47 mm/texel) a seam is still five texels wide —
+ * half the plate map's resolution is genuinely enough here, and it halves both
+ * the bake cost and the resident VRAM of the new tier.
+ */
+const MACRO_SIZE_BY_PRESET: readonly number[] = [512, 1024, 1024, 1024];
+
 /** Deterministic seeds — the universe must be reproducible from a seed alone. */
 const SEED_HULL = hashSeed('starfall.hull.plating');
+const SEED_MACRO = hashSeed('starfall.hull.macro');
 const SEED_FIRE = hashSeed('starfall.fx.fireball');
 const SEED_NOISE = hashSeed('starfall.fx.bluenoise');
 
@@ -219,6 +280,10 @@ ${GLSL_NOISE}
 ${GLSL_UTIL}
 ${GLSL_TILE_NOISE}
 
+/** Centre of the baked roughness distribution. Interpolated from the exported
+ *  TS constant, and read back by hullMaterial.ts from the same constant. */
+const float SF_ROUGH_MEAN = ${SURFACE_ROUGH_MEAN.toFixed(4)};
+
 const float SF_PI2 = 6.28318530718;
 /** Max recursive splits below the macro cell. 7 gives ~1:8 plate size spread. */
 const int   SF_DEPTH = 7;
@@ -258,6 +323,7 @@ vec4  gLvl;   // subdivision level of the (-x, +x, -y, +y) edges
 vec4  gE;     // ABSOLUTE tile coordinate of those four edges
 float gId;    // stable per-plate hash
 float gMac;   // per-macro-cell hash
+float gBusy;  // 0..1 DETAIL BUDGET for this plate: 0 = quiet armour, 1 = machinery
 
 // --- surface state, written by sfHeight ------------------------------------
 float gGroove;  // panel-line mask, 0 on the plate, 1 in the gap
@@ -358,6 +424,35 @@ void sfPlate(vec2 uv) {
   gE = vec4(mo.x + o.x * ms.x, mo.x + (o.x + s.x) * ms.x,
             mo.y + o.y * ms.y, mo.y + (o.y + s.y) * ms.y);
   gId = sf_hash11(o.x * 443.1 + o.y * 197.7 + s.x * 71.3 + s.y * 131.9 + gMac * 51.0);
+
+  // -------------------------------------------------------------------------
+  // THE DETAIL BUDGET, at plate scale       (critique round 2, headline note)
+  // -------------------------------------------------------------------------
+  // *"Our quietest 24 px tile measures 1.02-1.70 of detail energy where the
+  // reference measures 0.05. The reference is ~70% large smooth armour plate
+  // carrying only scribed panel lines, with greeble concentrated into three or
+  // four deliberate clusters."*
+  //
+  // Measured, as the standard deviation of sRGB luma inside 24 px hull tiles:
+  // the reference's quiet armour face runs min 2.11 / p25 3.33 and its
+  // machinery band runs min 8.87 / p25 18.8 — a 22x spread across one hull.
+  // The Carrier deck ran min 18.2 / p25 24.7 — a 1.9x spread, i.e. no silence
+  // anywhere. So detail is BUDGETED per plate here, exactly as it is budgeted
+  // per 90 m district in the hull shader.
+  //
+  // The field is a low-frequency tiling fbm sampled at the plate's ORIGIN, so
+  // every fragment of a plate gets the same value and neighbouring plates get
+  // similar ones: the busy plates arrive in CLUSTERS (a machinery district)
+  // rather than as salt-and-pepper. A per-plate hash is folded in at 40% so a
+  // cluster is not a solid rectangle of greeble.
+  //
+  // What it gates: fastener rows, hatches, vents, stencilled decals, grime
+  // streaks, plate-to-plate albedo scatter and the rolled-sheet micro-tooth.
+  // What it NEVER gates: panel lines, weld beads, plate level steps, the wear
+  // band and the roughness spread — the scribing and the finish that make
+  // silence read as armour rather than as blank plastic.
+  float cluster = sf_tfbm(vec2(gE.x, gE.z) * 3.0, vec2(3.0), 3, uSeed * 67.3);
+  gBusy = smoothstep(0.42, 0.60, cluster * 0.72 + sf_hash11(gId * 163.1 + 3.3) * 0.40);
 }
 
 /**
@@ -413,8 +508,11 @@ float sfHeight(vec2 uv) {
   warp += (sf_tfbm(uv * 4.0, vec2(4.0), 3, uSeed * 0.31) - 0.5) * 1.6 * MM_WARP * uMM;
   // Rolled-sheet tooth: a few tenths of a millimetre at ~7 cm, far too small to
   // see as shape but enough to stop a big plate reading as a mirror-flat panel
-  // once a hard key light rakes across it.
-  warp += (sf_tfbm(uv * 88.0, vec2(88.0), 2, uSeed * 61.3) - 0.5) * 0.55 * uMM;
+  // once a hard key light rakes across it. Budgeted: a quiet armour face keeps
+  // only a fifth of it, because at the new base gloss this tooth is the single
+  // biggest contributor to the "detail everywhere" floor.
+  warp += (sf_tfbm(uv * 88.0, vec2(88.0), 2, uSeed * 61.3) - 0.5)
+        * mix(0.11, 0.60, gBusy) * uMM;
 
   float h = plateH + warp;
   h -= groove * MM_GROOVE_DEEP * uMM;
@@ -428,7 +526,11 @@ float sfHeight(vec2 uv) {
   float rivH = 0.0;
   float inset = MM_RIVET_INSET * uMM;
   float rr = max(MM_RIVET_R * uMM, 1.3 * gTx);
-  if (sf_hash11(gId * 13.77 + 1.3) > 0.34 && min(P.x, P.y) > inset * 4.0) {
+  // Budgeted: a quiet armour plate is almost never bolted (threshold 0.93), a
+  // plate in a machinery district almost always is (0.22). Bolt rows are the
+  // highest-frequency albedo feature in the bake and were previously on two
+  // thirds of every plate on every hull.
+  if (sf_hash11(gId * 13.77 + 1.3) > mix(0.93, 0.22, gBusy) && min(P.x, P.y) > inset * 4.0) {
     float pitch = MM_RIVET_PITCH * uMM;
     float nX = max(2.0, floor(P.y / pitch + 0.5));
     float nY = max(2.0, floor(P.x / pitch + 0.5));
@@ -456,7 +558,9 @@ float sfHeight(vec2 uv) {
   vec2 hp = (Q - 0.5) * P;                       // absolute offset from centre
   float small = min(P.x, P.y);
 
-  if (hs > 0.90 && small > 0.16) {
+  // Hatches and vents are machinery, so they are budgeted too: on a quiet
+  // armour face the thresholds are effectively unreachable.
+  if (hs > mix(0.985, 0.84, gBusy) && small > 0.16) {
     // Maintenance hatch: recessed outline, slightly proud lid, corner bolts.
     vec2 hb = P * 0.5 - vec2(small * 0.24);
     float sd = sfSdBox(hp, hb, small * 0.06);
@@ -471,7 +575,7 @@ float sfHeight(vec2 uv) {
     float bm = 1.0 - smoothstep(0.80, 1.0, bt);
     h += sqrt(max(0.0, 1.0 - bt * bt)) * bm * MM_RIVET_H * uMM * 1.15;
     rivet = max(rivet, bm);
-  } else if (hs > 0.795 && small > 0.11) {
+  } else if (hs > mix(0.965, 0.70, gBusy) && small > 0.11) {
     // Louvred vent: a sunken box full of slats. The slat pitch is absolute, so
     // vents on a fighter and on a mothership have the same physical louvres.
     vec2 vb = P * 0.5 - vec2(small * 0.22);
@@ -517,8 +621,14 @@ float sfGrime(vec2 uv) {
   float bleed = exp(-gQ.y * gS.y / 0.09);
   float run = smoothstep(0.34, 0.88, streak) * bleed * mix(0.35, 1.0, dirty);
 
-  float g = soil * 0.30                // broad dirt fields
-          + run * 1.05                 // drip streaks off the plate edges
+  // Budgeted. Grime is what dirt DOES, and what it does is run out of vents,
+  // pool in seams and streak below machinery — it does not settle evenly over
+  // a clean armour belt. The broad soil field and the drip runs are therefore
+  // gated hard on the plate's detail budget, while the seam and vent pooling
+  // is not, because those are anchored to real features.
+  float budget = mix(0.16, 1.0, gBusy);
+  float g = soil * 0.30 * budget       // broad dirt fields
+          + run * 1.05 * budget        // drip streaks off the plate edges
           + gGroove * 0.30             // dirt pools in the seams
           + gVent * 0.50;              // and blows out of the vents
   return clamp(g * 0.94, 0.0, 1.0);
@@ -534,7 +644,11 @@ float sfDecal(vec2 uv) {
   float small = min(P.x, P.y);
   if (small < 0.09) return 0.0;
 
-  float k = sf_hash11(gId * 61.31 + 9.1);
+  // Budgeted: stencilling belongs beside the machinery it labels. Pushing the
+  // hash up by (1 - gBusy) takes markings off quiet armour entirely, which is
+  // what the reference does — its big plates carry paint graphics and nothing
+  // else, and its markings cluster around hatches and bays.
+  float k = sf_hash11(gId * 61.31 + 9.1) - (1.0 - gBusy) * 0.30;
   vec2 hp = (Q - 0.5) * P;
   float a = 0.0;
   float sw = max(2.0 * gTx, 1.2 * uMM);        // stroke softening
@@ -634,8 +748,15 @@ void main() {
   // Plate-to-plate value break-up. This is the channel that stops a hull from
   // reading as one continuous painted shell: hard steps at every seam, plus a
   // low-frequency drift so the steps do not look randomly assigned.
+  //
+  // Budgeted, and this is the single biggest lever on the measured detail
+  // floor: a +/-0.275 albedo step on EVERY plate is a permanent 24 px tile
+  // energy of ~18 no matter how the hull is lit. An armour belt now steps by
+  // +/-0.075 (a value drift you read as one plated surface) while a machinery
+  // district keeps the full break-up. The low-frequency drift is NOT budgeted
+  // — it is what stops a quiet face going dead flat.
   float plateVal = 0.5
-    + (sf_hash11(gId * 71.3 + 5.9) - 0.5) * 0.55
+    + (sf_hash11(gId * 71.3 + 5.9) - 0.5) * mix(0.15, 0.62, gBusy)
     + (sf_tfbm(uv * 7.0, vec2(7.0), 3, uSeed * 29.1) - 0.5) * 0.22
     + (gQ.y - 0.5) * 0.06;
   plateVal = clamp(plateVal, 0.0, 1.0);
@@ -658,14 +779,29 @@ void main() {
                         grime,
                         clamp(gRivet + gWeld * 0.55 + gHatch * 0.18, 0.0, 1.0));
   #else
-    // r roughness: plates vary widely, grooves are rougher (they collect dust
-    //   and never get polished), wear is burnished smooth, vents are matte.
-    float rough = mix(0.25, 0.75, sf_hash11(gId * 97.7 + 11.1));
-    rough = mix(rough, 0.88, gGroove * 0.80);
-    rough = mix(rough, 0.92, gVent * 0.85);
-    rough = mix(rough, 0.18, wear * 0.62);
+    // r roughness. The hull shader reads this as a SIGNED OFFSET around
+    //   SURFACE_ROUGH_MEAN. That constant is exported from this file, imported
+    //   by hullMaterial.ts and interpolated into BOTH shaders, so the bake and
+    //   the reader are one source of truth and cannot drift.
+    //
+    //   CRITIQUE ROUND 2 (blocker, two reviewers): "widen the plate roughness
+    //   spread ... and bias the surface bake's roughness channel mean down so
+    //   most plate is semi-gloss". The distribution is now centred on 0.38 with
+    //   a +/-0.34 plate-to-plate spread, which the shader amplifies by 1.05:
+    //   most plate is semi-gloss, some plates are near-mirror and their
+    //   neighbours are matte, and under one key light that difference IS the
+    //   broken moving highlight the review says reads as metal.
+    //
+    //   NOT budgeted by gBusy — see the note in sfPlate. Roughness carries no
+    //   albedo texture and is invisible until light hits it, so it costs
+    //   nothing against the detail floor and it is precisely what a large quiet
+    //   armour face needs in order to read as metal instead of as plastic.
+    float rough = SF_ROUGH_MEAN + (sf_hash11(gId * 97.7 + 11.1) - 0.5) * 0.68;
+    rough = mix(rough, 0.92, gGroove * 0.80);
+    rough = mix(rough, 0.94, gVent * 0.85);
+    rough = mix(rough, 0.06, wear * 0.75);          // machined edges are polished
     rough = mix(rough, min(1.0, rough + 0.22), grime * 0.55);
-    rough = clamp(rough + (sf_tfbm(uv * 64.0, vec2(64.0), 2, uSeed * 53.1) - 0.5) * 0.10, 0.03, 1.0);
+    rough = clamp(rough + (sf_tfbm(uv * 64.0, vec2(64.0), 2, uSeed * 53.1) - 0.5) * 0.10, 0.02, 1.0);
 
     // g metalness modulation, centred on 0.5 because the hull shader reads it
     //   as a signed offset. Bare metal shows through where paint has worn.
@@ -679,6 +815,257 @@ void main() {
                         wear,
                         sfDecal(uv));
   #endif
+#endif
+}
+`;
+
+// ---------------------------------------------------------------------------
+// GLSL — the MACRO structural bake
+// ---------------------------------------------------------------------------
+
+/**
+ * The macro structural generator — the tier that was missing entirely.
+ *
+ * Compiled twice with `SF_PASS` = 0 (mask RGBA) or 1 (tangent-space normal),
+ * both driven by the same height field so relief and masks cannot drift apart,
+ * exactly like the plate bake.
+ *
+ * WHAT IT AUTHORS, and why each thing is there:
+ *   - ARMOUR BLOCKS, 5-28 m, from the same seamless double-cut subdivision the
+ *     plate layer uses. Each block sits at one of three tiers — recessed bay,
+ *     deck level, proud armour slab — with a bevelled edge, so a capital's
+ *     flank is a mosaic of large hard-edged plates with their own values
+ *     rather than one continuous painted shell.
+ *   - STRUCTURAL BAY SEAMS between them, 0.26-0.62 m wide and 0.85 m deep.
+ *     These are the lines the eye follows down a kilometre of hull.
+ *   - SERVICE TRENCHES, 5.4 m wide and 2.4 m deep, running the length of the
+ *     tile in hashed segments, with transverse frames every 6 m inside them.
+ *     Countable features at a fixed physical pitch are the cheapest honest
+ *     scale cue there is — a 2.1 km hull shows ~350 of them, a 300 m destroyer
+ *     ~50, and the difference is legible without a size reference in frame.
+ *   - A POLISHED EDGE LIP band just outboard of every seam, trench lip and
+ *     slab bevel. The hull shader drives roughness and metalness off it, which
+ *     is where the 1-2 px specular line along every machined edge comes from.
+ *
+ * UNITS: tile units throughout (1.0 = one tile = `uTileM` metres); `gM` is one
+ * metre expressed in tile units, so every constant below is a real dimension.
+ */
+const MACRO_FRAG = /* glsl */ `
+uniform float uRes;    // texels along one edge of the baked tile
+uniform float uTileM;  // metres covered by one tile
+uniform float uSeed;
+
+varying vec2 vUv;
+
+${GLSL_NOISE}
+${GLSL_TILE_NOISE}
+
+/** Subdivisions below the macro cell. 4 gives blocks from ~5 m to ~28 m. */
+const int   MC_DEPTH = 4;
+/** Transverse frames per tile inside a trench — a whole number, so it tiles. */
+const float MC_RIBS  = 8.0;
+
+// --- structural dimensions, METRES ------------------------------------------
+const float M_SEAM_MAJ  = 0.62;   // half-width of a primary bay seam
+const float M_SEAM_MIN  = 0.26;   // half-width of a block joint
+const float M_SEAM_CHAM = 0.55;   // bevel run at the lip of a seam
+const float M_SEAM_DEEP = 0.85;   // seam depth
+const float M_SLAB      = 1.25;   // armour slab standing proud of the deck
+const float M_BAY       = 0.70;   // recessed bay floor below the deck
+const float M_TRENCH_W  = 2.70;   // service trench half-width
+const float M_TRENCH_D  = 2.40;   // service trench depth
+const float M_RIB       = 1.45;   // transverse frame height inside a trench
+const float M_LIP       = 1.50;   // width of the polished edge band
+
+float gM;    // one metre, tile units
+float gTx;   // one texel, tile units
+float gMin;  // smallest permitted block edge, tile units
+
+// --- block state ------------------------------------------------------------
+vec2  bQ;    // 0..1 inside the block
+vec2  bS;    // block size, tile units
+vec4  bLvl;  // subdivision level of the (-x, +x, -y, +y) edges
+float bId;   // stable per-block hash
+float bMac;  // per-macro-cell hash
+
+// --- surface state ----------------------------------------------------------
+float gSeam;   // seam / recess mask
+float gLip;    // polished machined edge band
+float gChan;   // inside a service trench
+float gRib;    // on a transverse frame inside a trench
+
+/**
+ * Which armour block this coordinate belongs to. Same construction as the
+ * plate bake: cut the tile TWICE per axis and read the result as a torus so no
+ * block boundary is pinned to the tile border, then subdivide inside the macro
+ * cell in local coordinates.
+ */
+void sfMacroBlock(vec2 uv) {
+  float ax0 = 0.06 + 0.30 * sf_hash11(uSeed +  3.11);
+  float ax1 = 0.54 + 0.34 * sf_hash11(uSeed +  7.53);
+  float ay0 = 0.08 + 0.28 * sf_hash11(uSeed + 11.71);
+  float ay1 = 0.56 + 0.32 * sf_hash11(uSeed + 17.93);
+
+  vec2 mo, ms;
+  if (uv.x >= ax0 && uv.x < ax1) { mo.x = ax0; ms.x = ax1 - ax0; }
+  else                           { mo.x = ax1; ms.x = 1.0 - (ax1 - ax0); }
+  if (uv.y >= ay0 && uv.y < ay1) { mo.y = ay0; ms.y = ay1 - ay0; }
+  else                           { mo.y = ay1; ms.y = 1.0 - (ay1 - ay0); }
+
+  vec2 q = fract(uv - mo) / ms;
+  bMac = sf_hash11(mo.x * 157.31 + mo.y * 91.71 + uSeed * 5.77);
+
+  vec2 o = vec2(0.0), s = vec2(1.0);
+  vec4 lvl = vec4(0.0);
+
+  for (int i = 0; i < MC_DEPTH; i++) {
+    float k  = sf_hash11(o.x * 271.7 + o.y * 143.1 + s.x * 61.3 + s.y * 89.1 + bMac * 29.0);
+    float k2 = sf_hash11(k * 83.7 + 11.1);
+    float k3 = sf_hash11(k2 * 47.3 + 5.9);
+
+    vec2 abs2 = s * ms;
+    bool canX = abs2.x * 0.32 > gMin;
+    bool canY = abs2.y * 0.32 > gMin;
+    if (!canX && !canY) break;
+    if (i >= 1 && k3 < 0.22) break;             // stochastic stop -> mixed sizes
+
+    bool splitX = canX && (!canY || abs2.x > abs2.y * mix(0.65, 1.55, k2));
+    float t = mix(0.32, 0.68, k);
+
+    if (splitX) {
+      float c = o.x + s.x * t;
+      if (q.x < c) { s.x *= t;                  lvl.y = float(i + 1); }
+      else         { o.x = c; s.x *= (1.0 - t); lvl.x = float(i + 1); }
+    } else {
+      float c = o.y + s.y * t;
+      if (q.y < c) { s.y *= t;                  lvl.w = float(i + 1); }
+      else         { o.y = c; s.y *= (1.0 - t); lvl.z = float(i + 1); }
+    }
+  }
+
+  bQ   = (q - o) / s;
+  bS   = s * ms;
+  bLvl = lvl;
+  bId  = sf_hash11(o.x * 389.1 + o.y * 211.7 + s.x * 67.3 + s.y * 127.9 + bMac * 43.0);
+}
+
+/** The macro height field, tile units, plus the masks that go with it. */
+float sfMacroH(vec2 uv) {
+  sfMacroBlock(uv);
+
+  vec2 P = bS, Q = bQ;
+  vec4 d = vec4(Q.x * P.x, (1.0 - Q.x) * P.x, Q.y * P.y, (1.0 - Q.y) * P.y);
+
+  // A level-0 cut is a structural bay seam and stays wide; deeper cuts are
+  // ordinary block joints. Floored at ~1.2 texels so they survive mipping.
+  vec4 w = mix(vec4(M_SEAM_MAJ), vec4(M_SEAM_MIN),
+               clamp(bLvl / float(MC_DEPTH), 0.0, 1.0)) * gM;
+  w = max(w, vec4(1.2 * gTx));
+  float cham = max(M_SEAM_CHAM * gM, 1.4 * gTx);
+
+  vec4 sprof = 1.0 - smoothstep(w, w + cham, d);
+  float seam = max(max(sprof.x, sprof.y), max(sprof.z, sprof.w));
+  float edgeD = min(min(d.x, d.y), min(d.z, d.w));
+
+  // -- block tier -----------------------------------------------------------
+  // Three levels, bevelled at the edge so a slab is a chamfered armour block
+  // and not a card lying on the deck. The bevel is also where the specular
+  // lip lives, which is the single strongest "this is metal" cue on the hull.
+  float k = sf_hash11(bId * 23.13 + 1.77);
+  float tier = k < 0.28 ? -M_BAY : (k < 0.72 ? 0.0 : M_SLAB);
+  float bevelW = max(1.0 * gM, 2.0 * gTx);
+  float bevel = smoothstep(0.0, bevelW, edgeD);
+  float h = tier * gM * bevel;
+
+  // A slight rake across the larger slabs so a hard key light cannot land on
+  // the whole flank at one angle — this is half of the "moving highlight".
+  h += (Q.x - 0.5) * (sf_hash11(bId * 61.7 + 3.3) - 0.5) * 0.55 * gM
+     * step(0.16, min(P.x, P.y));
+
+  h -= seam * M_SEAM_DEEP * gM;
+
+  // -- service trenches -----------------------------------------------------
+  // Two channels per tile at hashed offsets, running the full tile length (so
+  // they tile), broken into segments along their run so the hull does not read
+  // as corduroy, with transverse frames inside at a fixed 6 m pitch.
+  float o1 = sf_hash11(uSeed * 3.17 + 0.71);
+  float o2 = sf_hash11(uSeed * 5.93 + 2.31);
+  float dA = min(abs(fract(uv.y - o1 + 0.5) - 0.5), abs(fract(uv.y - o2 + 0.5) - 0.5));
+  float hw = max(M_TRENCH_W * gM, 2.0 * gTx);
+  float chamT = max(0.9 * gM, 1.4 * gTx);
+  float gate = smoothstep(0.42, 0.58,
+                          sf_tfbm(vec2(uv.x * 3.0, o1 * 11.0), vec2(3.0, 3.0), 2, uSeed * 13.3));
+  float chan = (1.0 - smoothstep(hw, hw + chamT, dA)) * gate;
+  float rp = fract(uv.x * MC_RIBS);
+  float rib = (1.0 - smoothstep(0.12, 0.26, abs(rp - 0.5))) * chan;
+
+  h -= chan * M_TRENCH_D * gM;
+  h += rib * M_RIB * gM;
+
+  // -- polished edge band ---------------------------------------------------
+  // Just OUTBOARD of the groove, not inside it: the machined lip of the plate.
+  vec4 lipV = smoothstep(w, w + 0.35 * gM, d)
+            * (1.0 - smoothstep(w + 0.45 * gM, w + M_LIP * gM, d));
+  float lip = max(max(lipV.x, lipV.y), max(lipV.z, lipV.w));
+  float tlip = smoothstep(hw, hw + chamT, dA)
+             * (1.0 - smoothstep(hw + chamT, hw + chamT + M_LIP * gM, dA)) * gate;
+  lip = max(lip, tlip);
+  lip = max(lip, (1.0 - bevel) * step(0.30, abs(tier)));   // the slab chamfer itself
+
+  gSeam = clamp(seam + chan * 0.85, 0.0, 1.0);
+  gLip  = clamp(lip, 0.0, 1.0);
+  gChan = chan;
+  gRib  = rib;
+  return h;
+}
+
+void main() {
+  vec2 uv = fract(vUv);
+
+  gM   = 1.0 / uTileM;
+  gTx  = 1.0 / uRes;
+  gMin = 5.0 * gM;                      // smallest armour block, 5 m
+
+#if SF_PASS == 1
+  // Central difference of the same height field, wrapped, so the macro normal
+  // tiles as cleanly as the layout and lands exactly on the seams.
+  float e = gTx;
+  float hL = sfMacroH(fract(uv - vec2(e, 0.0)));
+  float hR = sfMacroH(fract(uv + vec2(e, 0.0)));
+  float hD = sfMacroH(fract(uv - vec2(0.0, e)));
+  float hU = sfMacroH(fract(uv + vec2(0.0, e)));
+  float hC = sfMacroH(uv);              // last, so the globals are the centre's
+
+  // Height and uv share units, so this is a true slope. Clamped because a seam
+  // wall is a genuine near-vertical discontinuity and an unclamped spike there
+  // aliases into sparkle at fleet range.
+  float dx = clamp((hR - hL) / (2.0 * e), -8.0, 8.0);
+  float dy = clamp((hU - hD) / (2.0 * e), -8.0, 8.0);
+  vec3 n = normalize(vec3(-dx, -dy, 1.0));
+  gl_FragColor = vec4(n * 0.5 + 0.5, clamp(hC / (4.0 * gM) + 0.5, 0.0, 1.0));
+
+#else
+  sfMacroH(uv);
+
+  // g — block value. This is the channel that gives one hull a 2:1 internal
+  // value range at 48 m instead of the 8% bow-to-stern range the review
+  // measured, and it is the only value channel that survives to fleet range.
+  float val = 0.5
+    + (sf_hash11(bId * 77.3 + 7.9) - 0.5) * 0.92
+    + (sf_tfbm(uv * 2.0, vec2(2.0), 3, uSeed * 31.1) - 0.5) * 0.34;
+  val = clamp(val, 0.0, 1.0);
+
+  // Chew the lip with mid-frequency noise so the specular line is a broken
+  // machined edge rather than a uniform outline traced round every plate.
+  float chew = sf_tfbm(uv * 14.0, vec2(14.0), 3, uSeed * 47.7);
+  float lip = clamp(gLip * (0.45 + 0.90 * chew), 0.0, 1.0);
+
+  // a — macro cavity occlusion. Trenches and bay seams pool shadow; the ribs
+  // standing inside a trench catch light again, so the channel is not flat.
+  float ao = clamp(1.0 - gSeam * 0.42 - gChan * 0.45 * (1.0 - gRib * 0.8), 0.05, 1.0);
+
+  // r recess mask, g block value, b polished edge, a macro cavity AO
+  gl_FragColor = vec4(gSeam, val, lip, ao);
 #endif
 }
 `;
@@ -776,6 +1163,24 @@ function byte(v: number): number {
 // ---------------------------------------------------------------------------
 
 /**
+ * The hull set plus the MACRO structural tier.
+ *
+ * `HullTextureSet` lives in `core/contracts.ts` and is consumed by modules
+ * outside the render layer, so the new tier is added here as a structural
+ * extension rather than by widening the shared contract: every existing
+ * consumer keeps working untouched, and `hullMaterial` picks the macro maps up
+ * when they are present (it degrades to the two-tier look when they are not).
+ */
+export interface MacroHullTextureSet extends HullTextureSet {
+  /** RGBA: r = seam/trench recess, g = block value, b = polished edge, a = macro AO. */
+  macro: THREE.Texture;
+  /** Tangent-space normal of the macro relief; a = height about 0.5. */
+  macroNormal: THREE.Texture;
+  /** Scale in metres that one tile of the macro maps covers. */
+  macroTileMetres: number;
+}
+
+/**
  * The one texture factory. Bakes on construction-demand (nothing is generated
  * until it is first asked for) and caches everything it makes, so the second
  * caller of `hull()` pays nothing and shares the same GPU objects.
@@ -786,7 +1191,7 @@ export class ProceduralTextures implements TextureFactory {
   private readonly aniso: number;
 
   // --- caches --------------------------------------------------------------
-  private hullSet: HullTextureSet | null = null;
+  private hullSet: MacroHullTextureSet | null = null;
   private plumeTex: THREE.Texture | null = null;
   private readonly softCache = new Map<number, THREE.Texture>();
   private readonly starCache = new Map<number, THREE.Texture>();
@@ -821,14 +1226,15 @@ export class ProceduralTextures implements TextureFactory {
   // -------------------------------------------------------------------------
 
   /**
-   * The hull texture set: hierarchical plating, its matching micro normal, and
-   * the roughness / metalness / wear / decal packing.
+   * The hull texture set: the macro structural tier, the hierarchical plating,
+   * their matching normals, and the roughness / metalness / wear / decal
+   * packing.
    *
    * Baked once and cached forever — calling this twice returns the identical
    * object, which is what lets every hull material in the game share one set of
-   * uploads.
+   * uploads. Five bakes at load, ~8 ms total on a 2048 preset.
    */
-  hull(): HullTextureSet {
+  hull(): MacroHullTextureSet {
     if (this.hullSet) return this.hullSet;
 
     const size = HULL_SIZE_BY_PRESET[this.quality.preset] ?? 2048;
@@ -839,7 +1245,7 @@ export class ProceduralTextures implements TextureFactory {
       uSeed: { value: (SEED_HULL % 65536) / 65536 },
     };
 
-    // All three maps are DATA, not colour: the hull shader treats them as
+    // All the maps are DATA, not colour: the hull shader treats them as
     // masks, slopes and material parameters, so any sRGB transfer would be a
     // straight error rather than a look choice.
     const detailRt = this.makeTarget(size, THREE.NoColorSpace, THREE.RepeatWrapping);
@@ -850,15 +1256,32 @@ export class ProceduralTextures implements TextureFactory {
     this.bake(HULL_FRAG, uniforms, normalRt, { SF_PASS: 1 });
     this.bake(HULL_FRAG, uniforms, surfaceRt, { SF_PASS: 2 });
 
-    const set: HullTextureSet = {
+    // --- the macro tier: its own tile, its own seed, its own resolution -----
+    const mSize = MACRO_SIZE_BY_PRESET[this.quality.preset] ?? 1024;
+    const macroUniforms: Record<string, THREE.IUniform> = {
+      uRes: { value: mSize },
+      uTileM: { value: MACRO_TILE_METRES },
+      uSeed: { value: (SEED_MACRO % 65536) / 65536 },
+    };
+    const macroRt = this.makeTarget(mSize, THREE.NoColorSpace, THREE.RepeatWrapping);
+    const macroNrmRt = this.makeTarget(mSize, THREE.NoColorSpace, THREE.RepeatWrapping);
+    this.bake(MACRO_FRAG, macroUniforms, macroRt, { SF_PASS: 0 });
+    this.bake(MACRO_FRAG, macroUniforms, macroNrmRt, { SF_PASS: 1 });
+
+    const set: MacroHullTextureSet = {
       detail: detailRt.texture,
       normal: normalRt.texture,
       surface: surfaceRt.texture,
+      macro: macroRt.texture,
+      macroNormal: macroNrmRt.texture,
       tileMetres: HULL_TILE_METRES,
+      macroTileMetres: MACRO_TILE_METRES,
       dispose: () => {
         detailRt.dispose();
         normalRt.dispose();
         surfaceRt.dispose();
+        macroRt.dispose();
+        macroNrmRt.dispose();
       },
     };
     this.hullSet = set;

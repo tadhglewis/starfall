@@ -1,12 +1,37 @@
 /* ==========================================================================
    STARFALL — UI PANEL CHROME
    Owned by src/ui/build.ts and src/ui/tactical.ts. `src/style.css` owns the
-   document shell; everything here is namespaced `sf-` and scoped to the panels
-   so the two files can never fight over a selector.
+   document shell and the `.sf-panel > .sf-in` primitive; everything here is
+   namespaced `sf-` and scoped to the panels so the two files can never fight
+   over a selector.
 
    Look: etched glass over vacuum. Thin cyan rules, condensed uppercase type,
    monospaced numerals, no rounded-corner "app" softness. Colour is reserved for
    state — resources, warnings, team paint — never for decoration.
+
+   ROUND-1 CRITIQUE FIXES (verify/critique-round1.json, axis "ui"):
+
+     [C1] The `.sf-tile-reason` full-bleed "NEEDS STRIKE CRAFT D." overlay is
+          DELETED. Locked state is now carried by treatment — dimmed and
+          desaturated silhouette, a diagonal hatch wash, a lock badge, a dropped
+          cost — with the requirement text living in the inspector line and the
+          tooltip. Soft blocks (money / supply / queue) keep the tile at full
+          strength and only recolour the cost, because reviewer 2 asked us to
+          "pick one" rather than ship a half-dimmed mush.
+
+     [C2] Research nodes are 34 u tall with 11 u type, edges are orthogonal
+          hairlines with chevron heads, and the active project carries a
+          marching-ants ring. The graph scrolls rather than scaling down, so the
+          type size is independent of how much vertical room is left.
+
+     [C4] Screen inset reads `--sf-inset` (owned by style.css / hud.ts) so the
+          build panel, the minimap and the command bar share one gutter. Sizes
+          are fluid clamps against the viewport, not fixed px, so 1280x720 and
+          2560x1440 both read.
+
+     [C5] The queue gained a lead-job bar (name / percent / ETA), an explicit
+          CANCEL hint, and rally moved to two rows so the coordinate stops
+          ellipsising to "17.9k …".
    ========================================================================== */
 
 .sf-panel {
@@ -18,9 +43,21 @@
   --sf-line-hot: rgba(150, 215, 255, 0.62);
   --sf-text: #cfe4f5;
   --sf-dim: #7d95ab;
+  --sf-good: #57e0a0;
+  --sf-warn: #ffc65c;
+  --sf-bad: #ff6b5a;
+  --sf-res: #9fe8ff;
+
+  /* Shared HUD gutter. style.css/hud.ts own `--sf-inset`; these are fallbacks
+     so the panel is still correctly placed if it is loaded standalone. [C4] */
+  --sf-gutter: var(--sf-inset, var(--s3, 16px));
 
   font-family: var(--sf-font);
   color: var(--sf-text);
+  /* Left at the historic fixed value on purpose: `.sf-panel` is also the
+     primitive every hud.ts panel is built on, and that file is owned by
+     another module. Fluid sizing is applied on `.sf-build` below, where it
+     only affects the panel this file actually owns. [C4] */
   font-size: 13px;
   letter-spacing: 0.04em;
   -webkit-font-smoothing: antialiased;
@@ -33,20 +70,58 @@
 
 .sf-build {
   position: absolute;
-  left: 14px;
-  bottom: 14px;
-  width: 344px;
-  padding: 10px 12px 12px;
-  background: var(--sf-bg);
-  border: 1px solid var(--sf-line);
-  border-left: 2px solid var(--sf-accent);
-  backdrop-filter: blur(7px) saturate(1.1);
-  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55), inset 0 0 40px rgba(20, 60, 90, 0.10);
+  left: var(--sf-gutter);
+  bottom: var(--sf-gutter);
+  width: clamp(340px, 21vw, 470px);
+  font-size: clamp(11px, 0.63vw, 17px);
   pointer-events: auto;
   z-index: 30;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
 }
 
-.sf-build.is-idle { opacity: 0.72; }
+/* `.sf-panel > .sf-in` from style.css paints the fill and inherits the chamfer.
+   The gradient is repeated here as a fallback so the build panel is never a
+   transparent hole if the token is missing. */
+.sf-build-in {
+  display: flex;
+  flex-direction: column;
+  padding: 9px 11px 11px 13px;
+  /* Hard cap so the panel can never own the whole left edge of a short screen.
+     Combined with `min-height: 0` on the research section this makes the DAG
+     the thing that gives way on a viewport too short for everything, and it
+     gives way by SCROLLING rather than by scaling its type into
+     illegibility — the graph keeps its authored 11 u labels at every size.
+     At 1280x720 the whole tree still fits without scrolling. [C2][C4] */
+  max-height: calc(100vh - 2 * var(--sf-gutter));
+  background: var(--panel-fill, linear-gradient(
+    170deg,
+    rgba(11, 19, 29, 0.72) 0%,
+    rgba(6, 11, 18, 0.80) 55%,
+    rgba(4, 8, 13, 0.87) 100%
+  ));
+  overflow: hidden;
+}
+
+/* [C4] "The production panel's cyan left accent rule stops partway down the
+   panel instead of running its full height." It now runs the full clipped
+   height, inside the clip so the chamfer eats it correctly. */
+.sf-build-in::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: linear-gradient(
+    180deg,
+    var(--sf-accent) 0%,
+    color-mix(in srgb, var(--sf-accent) 55%, transparent) 68%,
+    color-mix(in srgb, var(--sf-accent) 20%, transparent) 100%
+  );
+  pointer-events: none;
+}
+
+.sf-build.is-idle { opacity: 0.74; }
 
 .sf-build-head {
   display: flex;
@@ -57,7 +132,7 @@
 }
 
 .sf-build-title {
-  font-size: 12px;
+  font-size: clamp(11px, 0.6vw, 16px);
   font-weight: 700;
   letter-spacing: 0.22em;
   color: var(--sf-accent);
@@ -65,18 +140,18 @@
 
 .sf-build-econ {
   font-family: var(--sf-mono);
-  font-size: 11px;
+  font-size: clamp(10px, 0.55vw, 15px);
   color: var(--sf-text);
   display: flex;
   gap: 6px;
 }
 
-.sf-econ-res { color: #9fe8ff; }
+.sf-econ-res { color: var(--sf-res); }
 .sf-econ-sep { color: var(--sf-dim); }
 
 .sf-build-producer {
-  margin-top: 6px;
-  font-size: 11px;
+  margin-top: 5px;
+  font-size: clamp(10px, 0.53vw, 14px);
   letter-spacing: 0.16em;
   color: var(--sf-dim);
 }
@@ -84,17 +159,23 @@
 /* ---- build grid ---------------------------------------------------------- */
 
 .sf-grid {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(var(--sf-cols, 4), minmax(0, 1fr));
   gap: 5px;
-  margin-top: 8px;
+  margin-top: 7px;
+}
+
+/* Twelve tiles at four across is three rows; on a short screen that pushes the
+   research graph off the bottom, so go six across and lose a row instead of
+   shrinking the type everywhere. */
+@media (max-height: 880px) {
+  .sf-build { --sf-cols: 6; }
 }
 
 .sf-tile {
   position: relative;
-  width: 62px;
-  height: 62px;
-  background: linear-gradient(160deg, rgba(30, 48, 66, 0.55), rgba(10, 18, 28, 0.75));
+  aspect-ratio: 1 / 1;
+  background: linear-gradient(160deg, rgba(30, 48, 66, 0.50), rgba(9, 16, 25, 0.78));
   border: 1px solid var(--sf-line);
   cursor: pointer;
   overflow: hidden;
@@ -116,7 +197,7 @@
 
 .sf-tile:hover {
   border-color: var(--sf-line-hot);
-  background: linear-gradient(160deg, rgba(46, 78, 106, 0.65), rgba(12, 22, 34, 0.8));
+  background: linear-gradient(160deg, rgba(46, 78, 106, 0.62), rgba(12, 22, 34, 0.82));
   transform: translateY(-1px);
 }
 
@@ -125,131 +206,224 @@
 .sf-tile-icon {
   position: absolute;
   left: 50%;
-  top: 46%;
-  width: 54px;
-  height: 54px;
+  top: 51%;
+  width: 90%;
+  height: 90%;
+  object-fit: contain;
   transform: translate(-50%, -50%);
-  image-rendering: auto;
   pointer-events: none;
 }
 
+/* [C1] "the class codes sit on the thumbnail with no backing plate and are
+   partly occluded by the silhouette on the COL tile" — chamfered plate. */
 .sf-tile-tag {
   position: absolute;
-  left: 4px;
-  top: 3px;
+  left: 0;
+  top: 0;
+  padding: 1px 5px 1px 4px;
   font-family: var(--sf-mono);
-  font-size: 9px;
-  letter-spacing: 0.10em;
-  color: var(--sf-dim);
+  font-size: clamp(8px, 0.42vw, 12px);
+  line-height: 1.25;
+  letter-spacing: 0.08em;
+  color: var(--sf-text);
+  background: rgba(4, 8, 14, 0.88);
+  border-right: 1px solid var(--sf-line);
+  border-bottom: 1px solid var(--sf-line);
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%);
   pointer-events: none;
 }
 
 .sf-tile-cost {
   position: absolute;
-  right: 4px;
-  bottom: 3px;
+  right: 3px;
+  bottom: 2px;
+  padding: 0 2px;
   font-family: var(--sf-mono);
-  font-size: 10px;
-  color: #9fe8ff;
-  text-shadow: 0 0 6px rgba(60, 160, 220, 0.5);
+  font-size: clamp(9px, 0.47vw, 13px);
+  color: var(--sf-res);
+  text-shadow: 0 0 6px rgba(6, 11, 18, 0.95), 0 1px 2px rgba(6, 11, 18, 0.95);
   pointer-events: none;
 }
 
-.sf-tile-reason {
-  /* Covers the whole tile so it can never collide with the cost or the tag. */
+/* ---- locked state: treatment, not a wall of text  [C1] ------------------- */
+
+/* Hard research lock. */
+.sf-tile.is-gated { cursor: not-allowed; }
+.sf-tile.is-gated:hover { transform: none; border-color: var(--sf-line); background: linear-gradient(160deg, rgba(30, 48, 66, 0.50), rgba(9, 16, 25, 0.78)); }
+.sf-tile.is-gated .sf-tile-icon { filter: grayscale(1) brightness(0.52) contrast(0.95); opacity: 0.55; }
+.sf-tile.is-gated .sf-tile-tag { color: rgba(125, 149, 171, 0.55); }
+.sf-tile.is-gated .sf-tile-cost { display: none; }
+
+.sf-tile.is-gated::before {
+  /* Diagonal hatch wash: says "not available" without spending any type. */
+  content: '';
   position: absolute;
   inset: 0;
-  display: grid;
-  place-items: center;
-  padding: 2px 3px;
-  font-size: 8px;
-  line-height: 1.15;
-  letter-spacing: 0.06em;
-  text-align: center;
-  color: #ffc65c;
-  background: rgba(6, 11, 18, 0.80);
-  opacity: 0;
+  background: repeating-linear-gradient(
+    135deg,
+    rgba(130, 190, 235, 0.00) 0 6px,
+    rgba(130, 190, 235, 0.055) 6px 7px
+  );
+  pointer-events: none;
+  z-index: 1;
+}
+
+.sf-tile-lock {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: clamp(10px, 0.56vw, 15px);
+  height: auto;
+  display: none;
+  z-index: 2;
   pointer-events: none;
 }
 
-.sf-tile.is-locked {
-  cursor: not-allowed;
-  filter: grayscale(0.85) brightness(0.55);
-  border-color: rgba(130, 190, 235, 0.12);
-}
+.sf-tile.is-gated .sf-tile-lock { display: block; }
+.sf-lock-shackle { fill: none; stroke: rgba(190, 214, 234, 0.80); stroke-width: 1.5; }
+.sf-lock-body { fill: rgba(190, 214, 234, 0.80); }
 
-.sf-tile.is-locked:hover { transform: none; }
-.sf-tile.is-locked .sf-tile-cost { opacity: 0.35; }
-.sf-tile.is-locked .sf-tile-reason { opacity: 1; }
-.sf-tile.is-gated .sf-tile-reason { color: #7d95ab; }
+/* Soft block — can afford it later. Frame and thumbnail stay at full strength;
+   only the number changes, plus a warning rule along the foot. */
+.sf-tile.is-short { box-shadow: inset 0 -2px 0 0 rgba(255, 198, 92, 0.55); }
+.sf-tile.is-short .sf-tile-cost { color: var(--sf-warn); }
 
 /* ---- detail readout ------------------------------------------------------ */
 
 .sf-detail {
-  margin-top: 8px;
-  padding: 6px 8px;
+  margin-top: 7px;
+  padding: 5px 8px 6px;
   border: 1px solid var(--sf-line);
-  border-left: 2px solid rgba(130, 190, 235, 0.45);
+  border-left: 2px solid rgba(130, 190, 235, 0.5);
   background: rgba(8, 14, 22, 0.55);
 }
 
 .sf-detail-name {
-  font-size: 12px;
+  font-size: clamp(12px, 0.66vw, 18px);
   font-weight: 700;
   letter-spacing: 0.14em;
 }
 
 .sf-detail-stats {
-  margin-top: 2px;
+  margin-top: 1px;
   font-family: var(--sf-mono);
-  font-size: 10px;
+  font-size: clamp(9px, 0.48vw, 13px);
   color: var(--sf-dim);
 }
 
 .sf-detail-note {
-  margin-top: 3px;
-  font-size: 10px;
+  margin-top: 2px;
+  font-size: clamp(10px, 0.5vw, 14px);
   letter-spacing: 0.10em;
-  color: #57e0a0;
+  color: var(--sf-good);
 }
 
-.sf-detail-note.is-bad { color: #ffc65c; }
+.sf-detail-note.is-bad { color: var(--sf-warn); }
 
 /* ---- sections ------------------------------------------------------------ */
 
-.sf-section { margin-top: 10px; }
+.sf-section { margin-top: 9px; }
+
+.sf-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--sf-line);
+  padding-bottom: 3px;
+  margin-bottom: 5px;
+}
+
+.sf-section-head .sf-section-label {
+  border-bottom: 0;
+  padding-bottom: 0;
+  margin-bottom: 0;
+}
 
 .sf-section-label {
-  font-size: 9px;
+  font-size: clamp(9px, 0.45vw, 12px);
   font-weight: 700;
   letter-spacing: 0.28em;
   color: var(--sf-dim);
   border-bottom: 1px solid var(--sf-line);
   padding-bottom: 3px;
-  margin-bottom: 6px;
+  margin-bottom: 5px;
+}
+
+/* [C5] The cancel affordance, stated instead of discovered. */
+.sf-section-hint {
+  font-size: clamp(8px, 0.4vw, 11px);
+  letter-spacing: 0.18em;
+  color: rgba(125, 149, 171, 0.65);
 }
 
 /* ---- build queue --------------------------------------------------------- */
 
+/* [C5] Lead-job readout. The arcs communicate ORDER well and duration badly;
+   this line answers "what is on the line and how long". */
+.sf-lead { margin-bottom: 6px; }
+
+.sf-lead-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sf-lead-name {
+  font-size: clamp(10px, 0.52vw, 14px);
+  font-weight: 600;
+  letter-spacing: 0.10em;
+  color: var(--sf-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sf-lead-eta {
+  font-family: var(--sf-mono);
+  font-size: clamp(9px, 0.47vw, 13px);
+  color: var(--sf-res);
+  white-space: nowrap;
+}
+
+.sf-lead-bar {
+  position: relative;
+  height: 3px;
+  margin-top: 3px;
+  background: rgba(130, 190, 235, 0.14);
+  overflow: hidden;
+}
+
+.sf-lead-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--sf-accent);
+  box-shadow: 0 0 8px rgba(95, 208, 255, 0.65);
+  transition: width 120ms linear;
+}
+
+.sf-lead.is-idle .sf-lead-name { color: rgba(125, 149, 171, 0.6); letter-spacing: 0.2em; }
+.sf-lead.is-idle .sf-lead-bar { opacity: 0.4; }
+
 .sf-queue {
   display: flex;
   align-items: center;
-  gap: 4px;
-  min-height: 36px;
+  gap: 5px;
+  min-height: 38px;
   padding-bottom: 11px;
 }
 
-.sf-queue.is-empty::before {
-  content: 'LINE IDLE';
-  font-size: 10px;
-  letter-spacing: 0.18em;
-  color: rgba(125, 149, 171, 0.6);
+/* An idle line should not reserve a slot strip it is not using — that dead
+   band was costing the research graph 50 px of the panel. */
+.sf-queue.is-empty {
+  min-height: 0;
+  padding-bottom: 0;
 }
 
 .sf-slot {
   position: relative;
-  width: 36px;
-  height: 36px;
+  width: clamp(32px, 1.85vw, 46px);
+  height: clamp(32px, 1.85vw, 46px);
   cursor: pointer;
   flex: 0 0 auto;
 }
@@ -261,9 +435,9 @@
   inset: 0;
   display: grid;
   place-items: center;
-  font-size: 13px;
-  color: #ff6b5a;
-  background: rgba(6, 11, 18, 0.72);
+  font-size: clamp(13px, 0.7vw, 18px);
+  color: var(--sf-bad);
+  background: rgba(6, 11, 18, 0.78);
   border-radius: 50%;
 }
 
@@ -288,12 +462,17 @@
   transition: stroke-dashoffset 90ms linear;
 }
 
+/* The head of the line gets a brighter ring so "next out of the hangar" is
+   visible without reading the labels. */
+.sf-slot:first-child .sf-arc-fill { stroke-width: 3.2; }
+
 .sf-slot-icon {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 26px;
-  height: 26px;
+  width: 70%;
+  height: 70%;
+  object-fit: contain;
   transform: translate(-50%, -50%);
   pointer-events: none;
 }
@@ -305,57 +484,88 @@
   bottom: -10px;
   text-align: center;
   font-family: var(--sf-mono);
-  font-size: 8px;
+  font-size: clamp(8px, 0.4vw, 11px);
   color: var(--sf-dim);
   pointer-events: none;
 }
 
 .sf-queue-more {
   font-family: var(--sf-mono);
-  font-size: 11px;
+  font-size: clamp(10px, 0.52vw, 14px);
   color: var(--sf-dim);
   padding-left: 2px;
 }
 
-/* ---- rally --------------------------------------------------------------- */
+/* ---- rally  [C5] --------------------------------------------------------- */
 
 .sf-rally {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 12px;
-  padding-top: 7px;
+  margin-top: 10px;
+  padding-top: 6px;
   border-top: 1px solid var(--sf-line);
 }
 
+.sf-rally-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sf-rally-gap { flex: 1 1 auto; }
+
 .sf-rally-label {
-  font-size: 9px;
+  position: relative;
+  padding-left: 11px;
+  font-size: clamp(9px, 0.45vw, 12px);
   font-weight: 700;
   letter-spacing: 0.24em;
   color: var(--sf-dim);
 }
 
+/* State dot: hollow when the rally is unset, lit when it is placed. */
+.sf-rally-label::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  margin-top: -2.5px;
+  border: 1px solid var(--sf-dim);
+  background: transparent;
+}
+
+.sf-rally.is-set .sf-rally-label { color: var(--sf-text); }
+.sf-rally.is-set .sf-rally-label::before {
+  border-color: var(--sf-accent);
+  background: var(--sf-accent);
+  box-shadow: 0 0 6px rgba(95, 208, 255, 0.8);
+}
+
+/* Full-width own line, so a three-axis coordinate never ellipsises. */
 .sf-rally-val {
-  flex: 1 1 auto;
+  margin-top: 3px;
   font-family: var(--sf-mono);
-  font-size: 10px;
-  color: var(--sf-text);
+  font-size: clamp(9px, 0.47vw, 13px);
+  color: var(--sf-dim);
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
 }
+
+.sf-rally.is-set .sf-rally-val { color: var(--sf-res); }
 
 .sf-btn {
   font-family: var(--sf-font);
-  font-size: 9px;
+  font-size: clamp(9px, 0.45vw, 12px);
   font-weight: 700;
   letter-spacing: 0.14em;
   color: var(--sf-text);
   background: rgba(20, 38, 55, 0.7);
   border: 1px solid var(--sf-line);
-  padding: 3px 7px;
+  padding: 3px 9px;
   cursor: pointer;
-  transition: background 90ms linear, border-color 90ms linear;
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%);
+  transition: background 90ms linear, border-color 90ms linear, color 90ms linear;
 }
 
 .sf-btn:hover {
@@ -363,81 +573,170 @@
   border-color: var(--sf-line-hot);
 }
 
-/* ---- research graph ------------------------------------------------------ */
-
-.sf-res-active {
-  font-family: var(--sf-mono);
-  font-size: 10px;
-  color: rgba(125, 149, 171, 0.75);
-  margin-bottom: 6px;
+.sf-btn:disabled {
+  cursor: default;
+  color: rgba(125, 149, 171, 0.42);
+  background: rgba(16, 26, 38, 0.5);
+  border-color: rgba(130, 190, 235, 0.10);
 }
 
-.sf-res-active.is-active {
-  color: #9fe8ff;
+/* ---- research graph  [C2] ------------------------------------------------ */
+
+.sf-res-active { margin-bottom: 6px; }
+
+.sf-res-active-text {
+  font-family: var(--sf-mono);
+  font-size: clamp(9px, 0.48vw, 13px);
+  color: rgba(125, 149, 171, 0.75);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sf-res-active.is-active .sf-res-active-text {
+  color: var(--sf-res);
   text-shadow: 0 0 8px rgba(60, 160, 220, 0.45);
 }
+
+.sf-res-active-bar {
+  height: 2px;
+  margin-top: 3px;
+  background: rgba(130, 190, 235, 0.14);
+  overflow: hidden;
+}
+
+.sf-res-active-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--sf-accent);
+  box-shadow: 0 0 8px rgba(95, 208, 255, 0.65);
+  transition: width 140ms linear;
+}
+
+/* Scroll rather than scale: the DAG keeps its authored type size whatever the
+   viewport height, which is the whole point of the legibility fix. */
+.sf-research {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.sf-res-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: clamp(150px, 34vh, 380px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(130, 190, 235, 0.28) transparent;
+  /* Fade the cut edge so a scrolled-off node reads as "more below" rather than
+     as a node that has been sliced in half by a bug. */
+  -webkit-mask-image: linear-gradient(180deg, #000 0, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(180deg, #000 0, #000 calc(100% - 14px), transparent 100%);
+}
+
+.sf-res-scroll::-webkit-scrollbar { width: 4px; }
+.sf-res-scroll::-webkit-scrollbar-track { background: transparent; }
+.sf-res-scroll::-webkit-scrollbar-thumb { background: rgba(130, 190, 235, 0.28); }
 
 .sf-res-svg {
   display: block;
   width: 100%;
   height: auto;
-  max-height: 210px;
   overflow: visible;
 }
 
 .sf-res-edge {
   fill: none;
-  stroke: rgba(130, 190, 235, 0.22);
+  stroke: rgba(130, 190, 235, 0.20);
   stroke-width: 1;
+  stroke-linejoin: round;
 }
+
+.sf-res-edge.is-live { stroke: rgba(150, 215, 255, 0.50); }
+.sf-res-edge.is-done { stroke: rgba(87, 224, 160, 0.42); }
+
+.sf-res-head {
+  fill: none;
+  stroke: rgba(130, 190, 235, 0.30);
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sf-res-head.is-live { stroke: rgba(150, 215, 255, 0.65); }
+.sf-res-head.is-done { stroke: rgba(87, 224, 160, 0.55); }
 
 .sf-res-node { cursor: pointer; }
 
 .sf-res-box {
-  fill: rgba(12, 22, 34, 0.85);
+  fill: rgba(9, 17, 26, 0.92);
   stroke: rgba(130, 190, 235, 0.34);
   stroke-width: 1;
 }
 
-.sf-res-fill {
-  fill: rgba(95, 208, 255, 0.20);
+.sf-res-fill { fill: rgba(95, 208, 255, 0.18); }
+
+.sf-res-ring {
+  fill: none;
+  stroke: var(--sf-accent);
+  stroke-width: 1.2;
+  stroke-dasharray: 5 4;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .sf-res-text {
   font-family: var(--sf-font);
-  font-size: 8.5px;
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.045em;
   fill: #cfe4f5;
   pointer-events: none;
 }
 
 .sf-res-cost {
   font-family: var(--sf-mono);
-  font-size: 8px;
-  fill: #9fe8ff;
+  font-size: 8.5px;
+  fill: var(--sf-res);
   pointer-events: none;
 }
 
 .sf-res-node:hover .sf-res-box { stroke: var(--sf-line-hot); }
 
 .sf-res-node.is-locked { cursor: not-allowed; }
-.sf-res-node.is-locked .sf-res-box { stroke: rgba(130, 190, 235, 0.12); }
-.sf-res-node.is-locked .sf-res-text { fill: rgba(207, 228, 245, 0.32); }
-.sf-res-node.is-locked .sf-res-cost { fill: rgba(159, 232, 255, 0.28); }
+.sf-res-node.is-locked .sf-res-box { stroke: rgba(130, 190, 235, 0.12); fill: rgba(7, 12, 19, 0.9); }
+.sf-res-node.is-locked .sf-res-text { fill: rgba(207, 228, 245, 0.34); }
+.sf-res-node.is-locked .sf-res-cost { fill: rgba(159, 232, 255, 0.26); }
 
-.sf-res-node.is-poor .sf-res-cost { fill: #ffc65c; }
+.sf-res-node.is-poor .sf-res-cost { fill: var(--sf-warn); }
 
+/* The active project, unmistakable: bright frame, filled progress, and a
+   marching-ants ring that nothing else in the panel does. */
 .sf-res-node.is-active .sf-res-box {
   stroke: var(--sf-accent);
-  stroke-width: 1.4;
+  stroke-width: 1.6;
 }
 .sf-res-node.is-active .sf-res-fill { fill: rgba(95, 208, 255, 0.34); }
+.sf-res-node.is-active .sf-res-text { fill: #ffffff; }
+.sf-res-node.is-active .sf-res-ring {
+  opacity: 0.95;
+  animation: sf-ants 1.4s linear infinite;
+}
+
+@keyframes sf-ants {
+  to { stroke-dashoffset: -18; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-res-node.is-active .sf-res-ring { animation: none; }
+}
 
 .sf-res-node.is-done { cursor: default; }
 .sf-res-node.is-done .sf-res-box { stroke: rgba(87, 224, 160, 0.55); }
 .sf-res-node.is-done .sf-res-fill { fill: rgba(87, 224, 160, 0.16); }
-.sf-res-node.is-done .sf-res-text { fill: #57e0a0; }
+.sf-res-node.is-done .sf-res-text { fill: var(--sf-good); }
+.sf-res-node.is-done .sf-res-cost { fill: rgba(87, 224, 160, 0.6); }
 
 /* --------------------------------------------------------------------------
    TACTICAL OVERLAY
@@ -472,10 +771,12 @@
   white-space: nowrap;
 }
 
+/* [C4] Same shared gutter token as the build panel, so the two bottom-docked
+   regions sit on one baseline instead of two arbitrary 14 px insets. */
 .sf-minimap {
   position: absolute;
-  right: 14px;
-  bottom: 14px;
+  right: var(--sf-inset, var(--s3, 16px));
+  bottom: var(--sf-inset, var(--s3, 16px));
   width: 176px;
   height: 176px;
   border: 1px solid rgba(130, 190, 235, 0.24);

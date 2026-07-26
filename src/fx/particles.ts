@@ -62,8 +62,6 @@ import type { World } from '../sim/world';
 export const FIRE_SHEET_DIM = 8;
 /** Pixel resolution requested for the fire sheet. */
 const FIRE_SHEET_PX = 1024;
-/** Edge length of the generated 2x2 sprite atlas, in pixels. */
-const ATLAS_PX = 1024;
 /** Fraction of the budget handed to the additive pool; the rest goes to alpha. */
 const ADDITIVE_SHARE = 0.72;
 /** Floats per instance attribute (all six are vec4). */
@@ -71,11 +69,38 @@ const V4 = 4;
 /** Slots swept per pool per frame while recounting the live population. */
 const SWEEP_SLICE = 8192;
 
-/** Sprite atlas cell assignment. `kind` 1 (fire) samples the fire sheet instead. */
-const CELL_SOFT = 0; // (0,0)
-const CELL_SPARK = 1; // (1,0)
-const CELL_SMOKE = 2; // (0,1)
-const CELL_FLARE = 3; // (1,1) — also the fallback for `kind` 1 with no fire sheet
+/**
+ * SPRITE ATLAS — 4 columns x 4 rows of square cells (critique round 1,
+ * particles.ts: "every spark, flash and muzzle event is the same soft round
+ * gaussian ... no sprite variety, nothing reads as a spark"; round 2 brief:
+ * "give the sprite atlas real variety: streaks, irregular shards, smoke wisps,
+ * embers, with varied rotation, colour temperature and lifetime").
+ *
+ * The atlas is FOUR FAMILIES of FOUR cells each — one family per row. A particle
+ * picks one of the four siblings of its family from its own stable shader seed,
+ * so a burst of thirty sparks draws roughly seven or eight copies of each of
+ * four different silhouettes instead of thirty of one:
+ *
+ *   row 0  glow    soft gaussian | torn hot halo | pinpoint + skirt | lobed flare
+ *   row 1  streak  fat capsule   | thin needle   | beaded dash      | curved comet
+ *   row 2  shard   lit chip      | ember + spike | long splinter    | angular chunk
+ *   row 3  smoke   billow puff   | torn wisp     | sheared veil     | vortex ring
+ *
+ * Cells are 192 px: sprites are drawn at well under 128 px on screen and the
+ * atlas is built on the CPU once at load, so 768x768 is the right trade.
+ */
+const ATLAS_COLS = 4;
+const ATLAS_ROWS = 4;
+/** Edge length of one atlas cell, in pixels. */
+const ATLAS_CELL = 192;
+/** Siblings per family — one full row. */
+const ATLAS_SIBS = 4;
+
+/** First cell of each family; siblings are `+0..+3`. `kind` 1 uses the fire sheet. */
+const CELL_GLOW = 0;
+const CELL_STREAK = 4;
+const CELL_SHARD = 8;
+const CELL_SMOKE = 12;
 
 // ---------------------------------------------------------------------------
 // Emit record
@@ -96,8 +121,17 @@ export interface EmitParams {
   life: number;            // seconds
   drag: number;            // per second velocity damping 0..1
   spin: number;            // rad/s billboard rotation
-  /** which sprite atlas layer: 0 soft, 1 fire sheet, 2 spark streak, 3 smoke */
-  kind: 0 | 1 | 2 | 3;
+  /**
+   * Which sprite FAMILY to draw. The concrete atlas cell is picked from the
+   * particle's own seed between the family's two siblings, so a burst is never
+   * one repeated sprite:
+   *   0 glow (4 siblings)         1 animated fire sheet
+   *   2 streak (4 siblings)       3 smoke (4 siblings)
+   *   4 shard (4 siblings)
+   * Historically typed `0 | 1 | 2 | 3`; widened for family 4. Old call sites
+   * assigning 0..3 still type-check.
+   */
+  kind: number;
   /** additive (true) vs alpha-blended (false) */
   additive: boolean;
   /** velocity-stretch factor for spark streaks, 0 = round */
@@ -140,7 +174,7 @@ const SHAPE_CONE = 1;
 const SHAPE_DISC = 2;
 
 interface Preset {
-  kind: 0 | 1 | 2 | 3;
+  kind: number;
   additive: boolean;
   shape: 0 | 1 | 2;
   /** Cone half-angle, radians (SHAPE_CONE only). */
@@ -165,6 +199,13 @@ interface Preset {
   jitter: number;
   /** Birth position scatter radius in units of `scale`. */
   scatter: number;
+  /**
+   * +/- colour-TEMPERATURE spread applied per particle, 0..1 (critique round 1:
+   * "everything is born and dies white ... no hot-to-cool ramp"). 0 keeps the
+   * quoted colour exactly; 0.6 means individual particles range from a cool
+   * deep-red ember to a blue-white spark inside the same burst.
+   */
+  temp: number;
   /** Cached max(r,g,b) of the start / end colour, for tinting. Filled at load. */
   iStart: number; iEnd: number;
 }
@@ -180,77 +221,110 @@ const mkPreset = (p: Omit<Preset, 'iStart' | 'iEnd'>): Preset => ({
  * corresponds to a fighter-calibre weapon impact (a sub-metre event).
  */
 const PRESETS: Record<string, Preset> = {
-  /** White-hot metal fragments thrown off an impact. Streaked, fast, short. */
+  /**
+   * White-hot metal fragments thrown off an impact. Streaked, fast, short.
+   * Chroma pushed hard (blue held near zero) so that even when the red channel
+   * clips the particle still reads ORANGE rather than white — critique round 1,
+   * "particles are blowing out to featureless white".
+   */
   spark: mkPreset({
     kind: 2, additive: true, shape: SHAPE_SPHERE, cone: 0,
-    spdMin: 26, spdMax: 95, sizeA: 0.34, sizeB: 0.05,
-    lifeMin: 0.32, lifeMax: 0.9, drag: 2.2, spin: 0, stretch: 1.0, turbulence: 0,
-    r: 2.8, g: 1.5, b: 0.55, rEnd: 1.0, gEnd: 0.2, bEnd: 0.035,
-    alpha: 1, alphaEnd: 0, jitter: 0.35, scatter: 0.15,
+    spdMin: 30, spdMax: 118, sizeA: 0.30, sizeB: 0.04,
+    lifeMin: 0.30, lifeMax: 1.0, drag: 2.2, spin: 0, stretch: 1.35, turbulence: 0,
+    r: 3.1, g: 1.18, b: 0.24, rEnd: 0.85, gEnd: 0.11, bEnd: 0.012,
+    alpha: 1, alphaEnd: 0, jitter: 0.45, scatter: 0.15, temp: 0.55,
   }),
   /** Cold grey-brown smoke that expands, slows and curls. Alpha-blended. */
   smoke: mkPreset({
     kind: 3, additive: false, shape: SHAPE_SPHERE, cone: 0,
     spdMin: 3, spdMax: 15, sizeA: 1.2, sizeB: 5.4,
-    lifeMin: 1.6, lifeMax: 3.4, drag: 1.5, spin: 0.55, stretch: 0, turbulence: 0.55,
+    lifeMin: 1.6, lifeMax: 3.4, drag: 1.5, spin: 0.75, stretch: 0, turbulence: 0.55,
     r: 0.16, g: 0.152, b: 0.145, rEnd: 0.035, gEnd: 0.035, bEnd: 0.045,
-    alpha: 0.5, alphaEnd: 0, jitter: 0.4, scatter: 0.6,
+    alpha: 0.5, alphaEnd: 0, jitter: 0.4, scatter: 0.6, temp: 0.18,
   }),
   /** The hot core of an explosion — animated fire sheet, blows out to white. */
   fireball: mkPreset({
     kind: 1, additive: true, shape: SHAPE_SPHERE, cone: 0,
     spdMin: 4, spdMax: 30, sizeA: 2.0, sizeB: 6.0,
     lifeMin: 0.42, lifeMax: 0.95, drag: 3.0, spin: 1.4, stretch: 0, turbulence: 0.2,
-    r: 2.4, g: 1.05, b: 0.3, rEnd: 0.3, gEnd: 0.05, bEnd: 0.015,
-    alpha: 0.9, alphaEnd: 0, jitter: 0.35, scatter: 1.1,
+    r: 2.4, g: 0.92, b: 0.20, rEnd: 0.3, gEnd: 0.045, bEnd: 0.012,
+    alpha: 0.9, alphaEnd: 0, jitter: 0.35, scatter: 1.1, temp: 0.45,
   }),
   /** Flat expanding ring of lit dust — reads as the shock front. */
   shockdust: mkPreset({
     kind: 3, additive: false, shape: SHAPE_DISC, cone: 0,
     spdMin: 38, spdMax: 72, sizeA: 1.8, sizeB: 9.0,
-    lifeMin: 0.75, lifeMax: 1.5, drag: 3.6, spin: 0.35, stretch: 0, turbulence: 0.25,
+    lifeMin: 0.75, lifeMax: 1.5, drag: 3.6, spin: 0.6, stretch: 0, turbulence: 0.25,
     r: 0.55, g: 0.45, b: 0.36, rEnd: 0.07, gEnd: 0.07, bEnd: 0.085,
-    alpha: 0.42, alphaEnd: 0, jitter: 0.35, scatter: 0.3,
+    alpha: 0.42, alphaEnd: 0, jitter: 0.35, scatter: 0.3, temp: 0.2,
   }),
-  /** Embers shed by tumbling wreckage. Slow, long-lived, gently streaked. */
+  /**
+   * Embers shed by tumbling wreckage. Slow, long-lived, tumbling chips.
+   * NB `stretch` must stay 0: velocity-alignment overrides billboard rotation
+   * in the vertex shader, and the whole point of this preset is now the tumble.
+   */
   debrisTrail: mkPreset({
-    kind: 0, additive: true, shape: SHAPE_SPHERE, cone: 0,
+    kind: 4, additive: true, shape: SHAPE_SPHERE, cone: 0,
     spdMin: 4, spdMax: 20, sizeA: 0.42, sizeB: 0.08,
-    lifeMin: 0.6, lifeMax: 1.6, drag: 1.1, spin: 0, stretch: 0.35, turbulence: 0.35,
-    r: 1.7, g: 0.6, b: 0.16, rEnd: 0.4, gEnd: 0.06, bEnd: 0.015,
-    alpha: 1, alphaEnd: 0, jitter: 0.45, scatter: 0.25,
+    lifeMin: 0.6, lifeMax: 1.6, drag: 1.1, spin: 2.6, stretch: 0, turbulence: 0.35,
+    r: 1.7, g: 0.48, b: 0.10, rEnd: 0.4, gEnd: 0.045, bEnd: 0.010,
+    alpha: 1, alphaEnd: 0, jitter: 0.45, scatter: 0.25, temp: 0.5,
   }),
   /** Barrel flash — a tight forward cone that dies in a couple of frames. */
   muzzle: mkPreset({
     kind: 1, additive: true, shape: SHAPE_CONE, cone: 0.42,
     spdMin: 55, spdMax: 145, sizeA: 1.1, sizeB: 0.18,
-    lifeMin: 0.055, lifeMax: 0.14, drag: 6.5, spin: 0.8, stretch: 0.55, turbulence: 0,
-    r: 3.6, g: 2.9, b: 2.1, rEnd: 1.1, gEnd: 0.55, bEnd: 0.22,
-    alpha: 1, alphaEnd: 0, jitter: 0.3, scatter: 0.1,
+    lifeMin: 0.055, lifeMax: 0.14, drag: 6.5, spin: 1.6, stretch: 0.55, turbulence: 0,
+    r: 3.6, g: 2.55, b: 1.5, rEnd: 1.1, gEnd: 0.42, bEnd: 0.14,
+    alpha: 1, alphaEnd: 0, jitter: 0.3, scatter: 0.1, temp: 0.35,
   }),
   /** Shield hit — a wide hemispherical spray that skids along the bubble. */
   shieldSpray: mkPreset({
     kind: 2, additive: true, shape: SHAPE_CONE, cone: 1.25,
     spdMin: 28, spdMax: 105, sizeA: 0.46, sizeB: 0.05,
-    lifeMin: 0.22, lifeMax: 0.6, drag: 3.4, spin: 0, stretch: 0.8, turbulence: 0,
-    r: 0.75, g: 1.85, b: 2.6, rEnd: 0.1, gEnd: 0.38, bEnd: 0.75,
-    alpha: 1, alphaEnd: 0, jitter: 0.3, scatter: 0.35,
+    lifeMin: 0.22, lifeMax: 0.6, drag: 3.4, spin: 0, stretch: 1.0, turbulence: 0,
+    r: 0.62, g: 1.75, b: 2.7, rEnd: 0.08, gEnd: 0.3, bEnd: 0.7,
+    alpha: 1, alphaEnd: 0, jitter: 0.35, scatter: 0.35, temp: 0.25,
+  }),
+  /**
+   * HULL STRIKE — the directional spark cone the critique asks for: a tight
+   * cone thrown back along the surface normal, very fast, hard needles, cooling
+   * from white through yellow to dark red over its own life.
+   */
+  hullSpark: mkPreset({
+    kind: 2, additive: true, shape: SHAPE_CONE, cone: 0.62,
+    spdMin: 55, spdMax: 210, sizeA: 0.30, sizeB: 0.03,
+    lifeMin: 0.24, lifeMax: 0.85, drag: 2.6, spin: 0, stretch: 1.7, turbulence: 0.05,
+    r: 3.4, g: 2.05, b: 0.85, rEnd: 0.75, gEnd: 0.075, bEnd: 0.008,
+    alpha: 1, alphaEnd: 0, jitter: 0.5, scatter: 0.2, temp: 0.6,
+  }),
+  /**
+   * Hard-edged lit chips spalled off armour by a hit. These are SHARDS, not
+   * glows — they tumble (high spin) and are what stops an impact reading as one
+   * repeated round sprite.
+   */
+  spall: mkPreset({
+    kind: 4, additive: true, shape: SHAPE_CONE, cone: 0.95,
+    spdMin: 18, spdMax: 78, sizeA: 0.34, sizeB: 0.12,
+    lifeMin: 0.45, lifeMax: 1.5, drag: 1.6, spin: 5.5, stretch: 0, turbulence: 0.25,
+    r: 1.9, g: 0.72, b: 0.16, rEnd: 0.22, gEnd: 0.035, bEnd: 0.008,
+    alpha: 1, alphaEnd: 0, jitter: 0.55, scatter: 0.35, temp: 0.7,
   }),
   /** Drifting ionised motes — ambient sparkle around drives and ion damage. */
   ionMotes: mkPreset({
     kind: 0, additive: true, shape: SHAPE_SPHERE, cone: 0,
     spdMin: 1, spdMax: 6.5, sizeA: 0.22, sizeB: 0.85,
     lifeMin: 1.2, lifeMax: 2.8, drag: 0.65, spin: 0, stretch: 0, turbulence: 1.25,
-    r: 0.22, g: 0.9, b: 1.5, rEnd: 0.03, gEnd: 0.13, bEnd: 0.25,
-    alpha: 0.7, alphaEnd: 0, jitter: 0.5, scatter: 1.0,
+    r: 0.18, g: 0.88, b: 1.6, rEnd: 0.02, gEnd: 0.11, bEnd: 0.24,
+    alpha: 0.7, alphaEnd: 0, jitter: 0.5, scatter: 1.0, temp: 0.2,
   }),
   /** Atmosphere venting from a breached hull — a directional gas jet. */
   vent: mkPreset({
     kind: 3, additive: false, shape: SHAPE_CONE, cone: 0.2,
     spdMin: 20, spdMax: 58, sizeA: 0.55, sizeB: 3.6,
-    lifeMin: 0.7, lifeMax: 1.7, drag: 2.6, spin: 0.4, stretch: 0, turbulence: 0.7,
+    lifeMin: 0.7, lifeMax: 1.7, drag: 2.6, spin: 0.9, stretch: 0, turbulence: 0.7,
     r: 0.62, g: 0.6, b: 0.58, rEnd: 0.09, gEnd: 0.1, bEnd: 0.13,
-    alpha: 0.5, alphaEnd: 0, jitter: 0.35, scatter: 0.15,
+    alpha: 0.5, alphaEnd: 0, jitter: 0.35, scatter: 0.15, temp: 0.15,
   }),
 };
 
@@ -284,6 +358,7 @@ varying float vKind;
 varying float vU;        // normalised age 0..1
 varying float vDepth;    // positive view-space depth, metres
 varying float vSize;
+varying float vSeed;     // stable per-particle 0..1 — picks the atlas sibling
 
 void main() {
   float age = uTime - aL.x;
@@ -298,6 +373,7 @@ void main() {
     vU = 0.0;
     vDepth = 1.0;
     vSize = 0.0;
+    vSeed = 0.0;
     #ifdef USE_LOGARITHMIC_DEPTH_BUFFER
       vFragDepth = 1.0;
       vIsPerspective = 0.0;
@@ -358,6 +434,7 @@ void main() {
   vKind = aF.x;
   vU = u;
   vSize = size;
+  vSeed = aF.w;
   vDepth = -mv.z;
 
   gl_Position = projectionMatrix * mv;
@@ -390,15 +467,19 @@ varying float vKind;
 varying float vU;
 varying float vDepth;
 varying float vSize;
+varying float vSeed;
 
 const float ATLAS_INSET = 0.006;
 const float FIRE_DIM = ${FIRE_SHEET_DIM.toFixed(1)};
+const float ATLAS_C = ${ATLAS_COLS.toFixed(1)};
+const float ATLAS_R = ${ATLAS_ROWS.toFixed(1)};
+const float ATLAS_S = ${ATLAS_SIBS.toFixed(1)};
 
-/** Map a 0..1 sprite uv into one cell of the 2x2 atlas (0 TL-ish .. 3). */
+/** Map a 0..1 sprite uv into one cell of the 4x4 atlas. */
 vec2 sf_cellUv(vec2 uv, float cell) {
   vec2 c = clamp(uv, ATLAS_INSET, 1.0 - ATLAS_INSET);
-  vec2 base = vec2(mod(cell, 2.0), floor(cell * 0.5));
-  return (base + c) * 0.5;
+  vec2 base = vec2(mod(cell, ATLAS_C), floor(cell / ATLAS_C));
+  return (base + c) / vec2(ATLAS_C, ATLAS_R);
 }
 
 /** Map a 0..1 sprite uv into the fire sheet frame selected by normalised age. */
@@ -425,17 +506,24 @@ float sf_linearDepth(float d) {
 void main() {
   #include <logdepthbuf_fragment>
 
+  // -- family -> atlas cell. The sibling is picked from the particle's own seed
+  //    across the family's FOUR cells, so a burst of thirty draws four distinct
+  //    silhouettes rather than one repeated sprite (round 2 brief: "give the
+  //    sprite atlas real variety").
+  float sib = floor(fract(vSeed * 7.31) * ATLAS_S);
   vec4 tex;
   if (vKind < 0.5) {
-    tex = texture2D(uAtlas, sf_cellUv(vUv, ${CELL_SOFT}.0));
+    tex = texture2D(uAtlas, sf_cellUv(vUv, ${CELL_GLOW}.0 + sib));
   } else if (vKind < 1.5) {
     tex = (uHasFire > 0.5)
       ? texture2D(uFire, sf_fireUv(vUv, vU))
-      : texture2D(uAtlas, sf_cellUv(vUv, ${CELL_FLARE}.0));
+      : texture2D(uAtlas, sf_cellUv(vUv, ${CELL_GLOW}.0 + 1.0));
   } else if (vKind < 2.5) {
-    tex = texture2D(uAtlas, sf_cellUv(vUv, ${CELL_SPARK}.0));
+    tex = texture2D(uAtlas, sf_cellUv(vUv, ${CELL_STREAK}.0 + sib));
+  } else if (vKind < 3.5) {
+    tex = texture2D(uAtlas, sf_cellUv(vUv, ${CELL_SMOKE}.0 + sib));
   } else {
-    tex = texture2D(uAtlas, sf_cellUv(vUv, ${CELL_SMOKE}.0));
+    tex = texture2D(uAtlas, sf_cellUv(vUv, ${CELL_SHARD}.0 + sib));
   }
 
   float a = vCol.a * tex.a;
@@ -454,7 +542,30 @@ void main() {
 
   if (a < 0.0035) discard;
 
-  gl_FragColor = vec4(vCol.rgb * tex.rgb, a);
+  // tex.rgb is the cell's internal luminance structure (filaments, facet
+  // shading, density) — NOT a flat 1.0. Multiplying it in is what stops a hot
+  // sprite reading as a featureless disc once its alpha saturates.
+  vec3 c = vCol.rgb * tex.rgb;
+
+  // -- blow-out guard (critique round 1 AND round 2 brief: "particles are still
+  //    blowing out to featureless white ... preserve hot cores while retaining
+  //    internal structure and colour"). Once the peak channel drives past 1 the
+  //    weaker channels are pulled toward their squared ratio, so an over-bright
+  //    ember clips to a saturated orange with a white filament through it rather
+  //    than to a flat white splat.
+  //
+  //    The strength now PEAKS in the 1..3 range — the band where a sprite would
+  //    otherwise wash out across its whole disc — and releases again above ~4,
+  //    which is where a genuine hot core lives and where white is correct. That
+  //    is the difference between "keeps its colour" and "has been dimmed": the
+  //    core is untouched, only the shoulder is re-chromed.
+  float pk = max(c.r, max(c.g, c.b));
+  if (pk > 1.0) {
+    float w = clamp((pk - 1.0) * 0.50, 0.0, 0.72) * (1.0 - smoothstep(4.0, 9.0, pk));
+    c = mix(c, c * (c / pk), w);
+  }
+
+  gl_FragColor = vec4(c, a);
 
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
@@ -490,29 +601,63 @@ function fbm2(x: number, y: number, salt: number): number {
 }
 
 /**
- * Build the 2x2 sprite atlas. Every cell fades to zero alpha at its border so
+ * Build the 4x4 sprite atlas. Every cell fades to zero alpha at its border so
  * mip generation cannot bleed one sprite into its neighbour.
  *
  * Cell layout (uv origin bottom-left, `flipY` disabled so canvas rows are uv
- * rows): 0 soft blob, 1 spark streak, 2 smoke puff, 3 hot flare.
+ * rows). FOUR siblings per family, deliberately different in silhouette, so a
+ * burst never reads as one repeated sprite (critique round 1, particles.ts:
+ * "eight near-identical white splats"; round 2 brief: "streaks, irregular
+ * shards, smoke wisps, embers, with varied rotation, colour temperature and
+ * lifetime"):
+ *
+ *    0 soft glow          1 torn filamented halo   2 pinpoint + skirt   3 lobed flare
+ *    4 capsule streak     5 thin needle            6 beaded dash        7 curved comet
+ *    8 lit stone chip     9 ember + spike flare   10 long splinter     11 angular chunk
+ *   12 billowing puff    13 torn filament wisp    14 sheared veil      15 vortex ring
+ *
+ * The RGB channel is NOT flat white: it carries per-texel luminance structure
+ * (facet shading, density, filaments) which the fragment shader multiplies into
+ * the particle colour, so a saturated hot sprite still has internal detail.
  */
 function buildAtlas(textures: TextureFactory, rng: Rng): THREE.Texture {
-  const N = ATLAS_PX;
-  const H = N >> 1; // cell size
+  const H = ATLAS_CELL;
+  const NW = ATLAS_COLS * H;
+  const NH = ATLAS_ROWS * H;
   const canvas = document.createElement('canvas');
-  canvas.width = N;
-  canvas.height = N;
+  canvas.width = NW;
+  canvas.height = NH;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('particles: 2D canvas unavailable');
 
-  const img = ctx.createImageData(N, N);
+  const img = ctx.createImageData(NW, NH);
   const px = img.data;
   const salt = rng.int(0, 0xffff);
   const smokeScale = 4.5;
 
-  for (let cell = 0; cell < 4; cell++) {
-    const ox = (cell & 1) * H;
-    const oy = (cell >> 1) * H;
+  // Shard silhouettes: convex polygons built from hashed half-planes, plus a
+  // fixed "key light" direction so a chip reads as a lit solid, not a decal.
+  // Two independent polygons — a many-sided spall flake and a blockier
+  // few-sided chunk — so cells 8 and 11 do not share an outline.
+  const SHARD_SIDES = 7;
+  const shardOff = new Float32Array(SHARD_SIDES);
+  const shardAng = new Float32Array(SHARD_SIDES);
+  for (let s = 0; s < SHARD_SIDES; s++) {
+    shardAng[s] = (s / SHARD_SIDES) * Math.PI * 2 + (hash3(s, 11, salt) - 0.5) * 0.55;
+    shardOff[s] = 0.30 + 0.42 * hash3(s, 29, salt);
+  }
+  const CHUNK_SIDES = 5;
+  const chunkOff = new Float32Array(CHUNK_SIDES);
+  const chunkAng = new Float32Array(CHUNK_SIDES);
+  for (let s = 0; s < CHUNK_SIDES; s++) {
+    chunkAng[s] = (s / CHUNK_SIDES) * Math.PI * 2 + (hash3(s, 41, salt) - 0.5) * 0.9;
+    chunkOff[s] = 0.34 + 0.46 * hash3(s, 53, salt);
+  }
+  const keyX = 0.62, keyY = 0.78;
+
+  for (let cell = 0; cell < ATLAS_COLS * ATLAS_ROWS; cell++) {
+    const ox = (cell % ATLAS_COLS) * H;
+    const oy = Math.floor(cell / ATLAS_COLS) * H;
     for (let j = 0; j < H; j++) {
       // -1..1 cell-local coordinates.
       const v = (j + 0.5) / H * 2 - 1;
@@ -521,12 +666,40 @@ function buildAtlas(textures: TextureFactory, rng: Rng): THREE.Texture {
         const r = Math.sqrt(u * u + v * v);
         let a = 0, lum = 1;
 
-        if (cell === CELL_SOFT) {
+        if (cell === CELL_GLOW) {
           // Gaussian blob, forced to exactly zero at r = 1.
           const g = Math.exp(-r * r * 4.0) - Math.exp(-4.0);
           a = Math.max(0, g) / (1 - Math.exp(-4.0));
           a *= a * 0.85 + a * 0.15;
-        } else if (cell === CELL_SPARK) {
+        } else if (cell === CELL_GLOW + 1) {
+          // Hot core inside a TORN halo: the wide lobe is chewed by noise so a
+          // flash has an irregular edge and internal filaments instead of being
+          // a perfect disc that clips to a white circle.
+          const n = fbm2((u + 1) * 3.1, (v + 1) * 3.1, salt + 77);
+          const core = Math.exp(-r * r * 30.0);
+          const halo = 0.36 * Math.exp(-r * r * 4.2) * (0.35 + 1.15 * n);
+          a = Math.min(1, core + halo) * Math.max(0, 1 - Math.pow(r, 5));
+          lum = Math.min(1, 0.55 + 0.6 * n + core);
+        } else if (cell === CELL_GLOW + 2) {
+          // PINPOINT + SKIRT: almost all the energy inside 10% of the radius,
+          // then a very wide, very faint skirt. Reads as a distant hot point
+          // rather than as a ball of light — the opposite falloff to cell 0, so
+          // a burst mixing the two has real size variance for free.
+          const dot = Math.exp(-r * r * 130.0);
+          const skirt = 0.16 * Math.exp(-r * r * 2.0);
+          a = Math.min(1, dot + skirt) * Math.max(0, 1 - Math.pow(r, 6));
+          lum = Math.min(1, 0.44 + 1.3 * dot);
+        } else if (cell === CELL_GLOW + 3) {
+          // LOBED FLARE: a radial mask whose edge is pushed in and out by five
+          // azimuthal lobes plus noise, so the silhouette is never a circle.
+          const th = Math.atan2(v, u);
+          const n = fbm2((u + 1) * 2.3, (v + 1) * 2.3, salt + 191);
+          const lobe = 0.62 + 0.20 * Math.sin(th * 5.0 + hash3(2, 7, salt) * 6.28)
+                            + 0.24 * n;
+          const m = 1 - Math.min(1, r / Math.max(lobe, 0.12));
+          a = Math.min(1, Math.pow(Math.max(0, m), 1.5) * 1.25 + Math.exp(-r * r * 40.0));
+          lum = Math.min(1, 0.40 + 0.55 * n + Math.exp(-r * r * 40.0));
+        } else if (cell === CELL_STREAK) {
           // Capsule along +v with a bright head and a thinning tail. +v is the
           // direction of travel once the vertex shader stretches the quad.
           const halfLen = 0.72, rad = 0.15;
@@ -537,25 +710,142 @@ function buildAtlas(textures: TextureFactory, rng: Rng): THREE.Texture {
           const headD = Math.sqrt(u * u + (v - halfLen * 0.86) * (v - halfLen * 0.86));
           const head = Math.exp(-headD * headD * 160.0);
           a = Math.min(1, body * taper + head);
-        } else if (cell === CELL_SMOKE) {
-          const n = fbm2((u + 1) * smokeScale, (v + 1) * smokeScale, salt);
-          // Warp the radial mask by the noise so the silhouette is ragged.
-          const mask = 1 - Math.min(1, r / (0.72 + 0.28 * n));
-          a = Math.max(0, mask * (0.25 + 1.05 * n) - 0.05);
-          a = Math.min(1, a * 1.35);
-          lum = 0.5 + 0.5 * n; // fakes internal density shading
+          lum = Math.min(1, 0.62 + 0.9 * head + 0.25 * body);
+        } else if (cell === CELL_STREAK + 1) {
+          // NEEDLE: half the width, longer, hotter head, and the tail breaks up
+          // into beads so a long spark does not read as a drawn line segment.
+          const halfLen = 0.88, rad = 0.062;
+          const vy = Math.max(-halfLen, Math.min(halfLen, v));
+          const d = Math.sqrt(u * u + (v - vy) * (v - vy)) / rad;
+          const t = Math.max(0, (v + halfLen) / (2 * halfLen));
+          const beads = 0.72 + 0.28 * Math.sin(t * 22.0 + hash3(0, 5, salt) * 6.28);
+          const body = Math.exp(-d * d * 2.1) * Math.pow(t, 1.9) * beads;
+          const headD = Math.sqrt(u * u + (v - halfLen * 0.92) * (v - halfLen * 0.92));
+          const head = Math.exp(-headD * headD * 300.0);
+          a = Math.min(1, body + head);
+          lum = Math.min(1, 0.5 + 1.1 * head + 0.3 * body);
+        } else if (cell === CELL_STREAK + 2) {
+          // BEADED DASH: the streak has broken into three separate dashes with
+          // gaps between them. Reads as a spark that is guttering rather than as
+          // a continuous line — the single most "not a plume" silhouette here.
+          const halfLen = 0.80, rad = 0.085;
+          const t = Math.max(0, Math.min(1, (v + halfLen) / (2 * halfLen)));
+          const gate = Math.max(0, Math.sin(t * Math.PI * 3.0 - 0.5));
+          const vy = Math.max(-halfLen, Math.min(halfLen, v));
+          const d = Math.sqrt(u * u + (v - vy) * (v - vy)) / rad;
+          const body = Math.exp(-d * d * 2.4) * Math.pow(gate, 0.6) * (0.3 + 0.7 * t);
+          const headD = Math.sqrt(u * u + (v - halfLen * 0.9) * (v - halfLen * 0.9));
+          const head = Math.exp(-headD * headD * 220.0);
+          a = Math.min(1, body + head);
+          lum = Math.min(1, 0.55 + 1.0 * head + 0.3 * body);
         } else {
-          // Hot core plus a wide, faint halo — the fire-sheet stand-in.
-          a = Math.min(1, Math.exp(-r * r * 26.0) + 0.32 * Math.exp(-r * r * 5.0));
-          a *= Math.max(0, 1 - Math.pow(r, 6));
+          if (cell === CELL_STREAK + 3) {
+            // CURVED COMET: the tail sweeps sideways behind the head, so a burst
+            // of these does not draw a family of parallel rules.
+            const halfLen = 0.86, rad = 0.075;
+            const t = Math.max(0, Math.min(1, (v + halfLen) / (2 * halfLen)));
+            const bend = (1 - t) * (1 - t) * 0.42 * (hash3(3, 9, salt) > 0.5 ? 1 : -1);
+            const uu = u - bend;
+            const vy = Math.max(-halfLen, Math.min(halfLen, v));
+            const d = Math.sqrt(uu * uu + (v - vy) * (v - vy)) / (rad * (0.4 + 0.9 * t));
+            const body = Math.exp(-d * d * 2.0) * Math.pow(t, 1.1);
+            const headD = Math.sqrt(uu * uu + (v - halfLen * 0.9) * (v - halfLen * 0.9));
+            const head = Math.exp(-headD * headD * 240.0);
+            a = Math.min(1, body + head);
+            lum = Math.min(1, 0.50 + 1.1 * head + 0.28 * body);
+          } else if (cell === CELL_SHARD) {
+            // Irregular convex chip: max over hashed half-planes. Hard edges are
+            // the whole point — this is the only non-blurry sprite in the set.
+            let m = -1;
+            let lit = 0;
+            for (let s = 0; s < SHARD_SIDES; s++) {
+              const nx = Math.cos(shardAng[s]), ny = Math.sin(shardAng[s]);
+              const d = u * nx + v * ny - shardOff[s];
+              if (d > m) { m = d; lit = nx * keyX + ny * keyY; }
+            }
+            // 2-texel soft edge only, so the silhouette stays crisp.
+            a = Math.max(0, Math.min(1, -m / 0.035));
+            const n = fbm2((u + 1) * 5.0, (v + 1) * 5.0, salt + 13);
+            // Facet shading: the face whose outward normal points at the key is
+            // bright, the opposite face falls to a dark rim.
+            lum = Math.min(1, 0.22 + 0.55 * Math.max(0, lit) + 0.35 * n);
+            // Hot rim right on the edge — molten spall.
+            const rim = Math.exp(-Math.pow(m / 0.09, 2.0));
+            lum = Math.min(1, lum + rim * 0.55);
+          } else if (cell === CELL_SHARD + 1) {
+            // EMBER: a hard dot with a small anisotropic spike flare.
+            const dot = Math.exp(-r * r * 110.0);
+            const sx = Math.exp(-u * u * 900.0) * Math.exp(-Math.abs(v) * 5.5) * 0.4;
+            const sy = Math.exp(-v * v * 900.0) * Math.exp(-Math.abs(u) * 5.5) * 0.4;
+            a = Math.min(1, dot + (sx + sy) * (0.4 + 0.6 * hash3(1, 3, salt)));
+            a *= Math.max(0, 1 - Math.pow(r, 4));
+            lum = Math.min(1, 0.55 + 1.2 * dot);
+          } else if (cell === CELL_SHARD + 2) {
+            // SPLINTER: a long narrow shard with chisel ends and a hard bright
+            // edge down one side. This is the fragment that reads as torn PLATE.
+            const halfW = 0.13, halfL = 0.82;
+            const taper = 1 - 0.55 * Math.abs(v) / halfL;
+            const inside = Math.abs(u) < halfW * taper && Math.abs(v) < halfL;
+            const dEdge = Math.min(halfW * taper - Math.abs(u), halfL - Math.abs(v));
+            a = inside ? Math.max(0, Math.min(1, dEdge / 0.02)) : 0;
+            const n = fbm2((u + 1) * 6.0, (v + 1) * 3.0, salt + 311);
+            // One lit long face, one in shadow: a hard value step across u.
+            lum = Math.min(1, (u > 0 ? 0.78 : 0.20) + 0.22 * n);
+          } else if (cell === CELL_SHARD + 3) {
+            // ANGULAR CHUNK: blockier, fewer sides, more of the cell filled.
+            let m = -1;
+            let lit = 0;
+            for (let s = 0; s < CHUNK_SIDES; s++) {
+              const nx = Math.cos(chunkAng[s]), ny = Math.sin(chunkAng[s]);
+              const d = u * nx + v * ny - chunkOff[s];
+              if (d > m) { m = d; lit = nx * keyX + ny * keyY; }
+            }
+            a = Math.max(0, Math.min(1, -m / 0.03));
+            const n = fbm2((u + 1) * 3.5, (v + 1) * 3.5, salt + 401);
+            lum = Math.min(1, 0.16 + 0.62 * Math.max(0, lit) + 0.28 * n);
+          } else if (cell === CELL_SMOKE) {
+            const n = fbm2((u + 1) * smokeScale, (v + 1) * smokeScale, salt);
+            // Warp the radial mask by the noise so the silhouette is ragged.
+            const mask = 1 - Math.min(1, r / (0.72 + 0.28 * n));
+            a = Math.max(0, mask * (0.25 + 1.05 * n) - 0.05);
+            a = Math.min(1, a * 1.35);
+            lum = 0.5 + 0.5 * n; // fakes internal density shading
+          } else if (cell === CELL_SMOKE + 1) {
+            // WISP: a torn filament — narrow across, long along, with holes.
+            const n = fbm2((u + 1) * 3.4, (v + 1) * 7.5, salt + 211);
+            const across = 1 - Math.min(1, Math.abs(u) / (0.20 + 0.42 * n));
+            const along = 1 - Math.min(1, Math.abs(v) / 0.95);
+            a = Math.max(0, across * Math.pow(along, 0.7) * (0.15 + 1.25 * n) - 0.08);
+            a = Math.min(1, a * 1.3);
+            lum = 0.42 + 0.58 * n;
+          } else if (cell === CELL_SMOKE + 2) {
+            // SHEARED VEIL: very low density, very wide, skewed. This is the cell
+            // that supplies the QUIET in a smoke cloud — a field of puffs all at
+            // the same density is what makes exhaust read as cotton wool.
+            const su = u + v * 0.45;
+            const n = fbm2((su + 1) * 2.2, (v + 1) * 5.0, salt + 509);
+            const mask = (1 - Math.min(1, Math.abs(su) / 0.92))
+                       * (1 - Math.min(1, Math.abs(v) / 0.92));
+            a = Math.max(0, Math.pow(mask, 0.8) * (0.05 + 0.70 * n) - 0.04);
+            a = Math.min(1, a * 0.9);
+            lum = 0.34 + 0.5 * n;
+          } else {
+            // VORTEX RING: a broken annulus of gas — the silhouette a puff turns
+            // into as it entrains and its centre evacuates.
+            const n = fbm2((u + 1) * 3.8, (v + 1) * 3.8, salt + 607);
+            const ring = Math.exp(-Math.pow((r - 0.56 - 0.14 * n) / 0.26, 2.0));
+            a = Math.max(0, ring * (0.2 + 1.0 * n) - 0.05);
+            a = Math.min(1, a * 1.2) * Math.max(0, 1 - Math.pow(r, 5));
+            lum = 0.40 + 0.55 * n;
+          }
         }
 
         // Hard-kill the last few texels so cells never bleed under mipping.
         const edge = Math.min(1, Math.min(i, j, H - 1 - i, H - 1 - j) / 6);
         a *= edge;
 
-        const o = ((oy + j) * N + (ox + i)) * 4;
-        const c = Math.round(255 * lum);
+        const o = ((oy + j) * NW + (ox + i)) * 4;
+        const c = Math.round(255 * Math.max(0, Math.min(1, lum)));
         px[o] = c;
         px[o + 1] = c;
         px[o + 2] = c;
@@ -797,6 +1087,24 @@ let _ax = 0, _ay = 0, _az = 0;
 let _t1x = 0, _t1y = 0, _t1z = 0;
 let _t2x = 0, _t2y = 0, _t2z = 0;
 
+/**
+ * Colour-temperature multiplier for a particle, written into `_tmp`.
+ *
+ * `t` runs -1 (cool: a dull deep-red ember) .. +1 (hot: a blue-white spark).
+ * The curve is a cheap Planckian stand-in — red gains as it cools, blue and
+ * green gain as it heats — and it is applied to BOTH the birth and death
+ * colours so a burst spans a real temperature range instead of every particle
+ * being born and dying at the same white (critique round 1, particles.ts).
+ */
+const _tmp = { r: 1, g: 1, b: 1 };
+function tempTint(t: number): void {
+  _tmp.r = 1 - 0.20 * t;
+  _tmp.g = 1 + 0.13 * t - 0.06 * t * t;
+  _tmp.b = 1 + 0.85 * t + 0.20 * t * t;
+  if (_tmp.b < 0.05) _tmp.b = 0.05;
+  if (_tmp.g < 0.15) _tmp.g = 0.15;
+}
+
 /** Build an orthonormal basis around the unit axis (ax, ay, az). */
 function basisFromAxis(ax: number, ay: number, az: number): void {
   _ax = ax; _ay = ay; _az = az;
@@ -875,7 +1183,9 @@ export class ParticleSystem implements RenderSystem {
 
     this.uniforms = {
       uTime: { value: 0 },
-      uStreakTime: { value: 0.012 },
+      // Seconds of travel a stretch = 1 streak spans. Raised from 0.012: a
+      // spark must read as a STREAK, not a disc (critique round 1).
+      uStreakTime: { value: 0.022 },
       uTurbFreq: { value: 0.35 },
       uTurbAmp: { value: 2.5 },
       uAtlas: { value: this.atlas },
@@ -990,7 +1300,6 @@ export class ParticleSystem implements RenderSystem {
     P.additive = pr.additive;
     P.stretch = pr.stretch;
     P.turbulence = pr.turbulence;
-    P.r = cr; P.g = cg; P.b = cb;
     P.rEnd = er; P.gEnd = eg; P.bEnd = eb;
     P.alpha = pr.alpha;
     P.alphaEnd = pr.alphaEnd;
@@ -1028,6 +1337,21 @@ export class ParticleSystem implements RenderSystem {
       const jit = 1 + rng.sign() * pr.jitter;
       const scat = pr.scatter * s * rng.next();
 
+      // -- per-particle colour temperature. Hotter particles are also shorter
+      //    lived and slightly smaller, which is how a real spark shower reads:
+      //    a few blue-white needles out front, a long tail of dull red embers.
+      let tk = 1;
+      if (pr.temp > 0) {
+        const t = rng.sign() * pr.temp;
+        tempTint(t);
+        P.r = cr * _tmp.r; P.g = cg * _tmp.g; P.b = cb * _tmp.b;
+        P.rEnd = er * _tmp.r; P.gEnd = eg * _tmp.g; P.bEnd = eb * _tmp.b;
+        tk = 1 - t * 0.22;
+      } else {
+        P.r = cr; P.g = cg; P.b = cb;
+        P.rEnd = er; P.gEnd = eg; P.bEnd = eb;
+      }
+
       P.x = x + dx * scat;
       P.y = y + dy * scat;
       P.z = z + dz * scat;
@@ -1036,8 +1360,10 @@ export class ParticleSystem implements RenderSystem {
       P.vz = dz * spd;
       P.size = pr.sizeA * sizeK * jit;
       P.sizeEnd = pr.sizeB * sizeK * jit;
-      P.life = rng.range(pr.lifeMin, pr.lifeMax) * lifeK;
-      P.spin = pr.spin > 0 ? rng.sign() * pr.spin : 0;
+      P.life = rng.range(pr.lifeMin, pr.lifeMax) * lifeK * tk;
+      // Random |spin| as well as random sign: a burst of shards must not tumble
+      // in lockstep. The shader already offsets start rotation by the seed.
+      P.spin = pr.spin > 0 ? rng.sign() * pr.spin * (0.35 + rng.next()) : 0;
       this.emit();
     }
   }

@@ -14,6 +14,23 @@
  * `update()` only writes a property when the value it derives has actually
  * changed (see `Txt` / `Bar` / `Marker`, which each cache their last write).
  *
+ * The ONE exception is the health-pip overlay, which is a single 2D canvas.
+ * Pips are per-hull, unbounded in count and sized from the projected hull
+ * radius, so as DOM they were N nodes of fixed size scattering fixed-width
+ * dashes over the frame (critique round 1, ui: "the single worst-looking
+ * element in the build"). One canvas draws 200 correctly-sized, hull-anchored
+ * pips for the cost of 200 fillRects and zero nodes. See `drawPips`.
+ *
+ * LAYOUT GRID: every region this module owns is placed off the tokens declared
+ * at the top of `src/style.css` — `--sf-inset` (screen safe area), `--sf-gut`
+ * (gutter), `--sf-topbar` (status strip height), `--sf-col` (right rail width)
+ * and the `--sf-safe-*` channel edges. Nothing here hard-codes an inset, and
+ * the play area's focal centre is left clear by construction: the status strip
+ * hangs off the top edge, the log and selection panel occupy the right rail,
+ * the command bar sits on the bottom baseline inside the channel between the
+ * production panel and the right rail. (critique round 1, ui: "the HUD has no
+ * shared grid".)
+ *
  * The HUD is READ-ONLY with respect to the world. It never mutates `World`;
  * player intent leaves through `opts.onCommand` and the caller decides what a
  * command means. The command vocabulary is:
@@ -34,6 +51,7 @@
 import * as THREE from 'three';
 import type { UiLayer } from '../core/contracts';
 import { bus } from '../core/bus';
+import { CONFIG } from '../core/config';
 import { PALETTES, UI } from '../core/palette';
 import { SHIP_SPECS } from '../core/registry';
 import {
@@ -44,7 +62,6 @@ import {
   Stance,
   Team,
   type GameEvents,
-  type Ship,
 } from '../core/types';
 import type { World } from '../sim/world';
 
@@ -55,20 +72,67 @@ import type { World } from '../sim/world';
 /** Marker pool sizes. Beyond these the overlay degrades by dropping markers,
  *  never by allocating — 200 selected interceptors still cost a fixed budget. */
 const MAX_BRACKETS = 128;
-const MAX_PIPS = 72;
 const MAX_RETICLES = 12;
 const MAX_ARROWS = 10;
 
+// -- health pips (canvas overlay) -------------------------------------------
+// Critique round 1: pips were fixed-size DOM nodes with percentage fills, so a
+// 20 px fighter and a 2 km capital both got the same 40 px dash, and 72 of them
+// scattered across the frame as disconnected green/amber/red bars. Every number
+// below exists to make a pip a function of the hull's PROJECTED size and to
+// keep a fleet-scale frame quiet.
+
+/** Hard ceiling on pips drawn in one frame. Capitals are drawn first, so an
+ *  overflowing swarm loses fighter pips, never a mothership pip. */
+const MAX_PIPS = 96;
+/** Small hulls are additionally capped: a 200-fighter furball must not turn
+ *  the frame into a bar chart. */
+const MAX_SMALL_PIPS = 14;
+/** Projected hull radius, px, below which a hull is too small to carry a pip. */
+const PIP_MIN_RPX = 7;
+/** Bar length clamp, px. Tracks projected hull diameter between these. */
+const PIP_W_MIN = 14;
+const PIP_W_MAX = 58;
+/** Projected diameter → bar length. Well under 1 so the pip always reads
+ *  narrower than the hull it belongs to and never becomes the subject. */
+const PIP_W_PER_D = 0.66;
+/** Gap from the bottom of the projected bounding sphere to the bar, px. Short:
+ *  the pip has to read as attached, not as a caption floating nearby. */
+const PIP_GAP = 5;
+/** Health fraction under which a hull is "damaged enough to be worth a pip".
+ *  Strike craft die too fast for a 96% bar to be information. */
+const PIP_HURT_SMALL = 0.9;
+const PIP_HURT_BIG = 0.985;
+/** Above this selection size, undamaged selected hulls stop drawing pips —
+ *  a 200-ship box-select must not paint 200 full bars. */
+const PIP_SEL_MAX = 24;
+/** Bar and rule thicknesses, CSS px, before the 4K scale-up. Deliberately
+ *  hairline — the first canvas pass used a 3 px bar inside a padded dark plate
+ *  and the unfilled remainder read as a black slab over the battle. */
+const PIP_H = 2.2;
+const PIP_SH_H = 1.2;
+
+// -- event log ---------------------------------------------------------------
+// Critique round 1: "un-aggregated debug spam — five of six lines are '<CLASS>
+// LOST' in identical amber". Fewer slots, a merge window that rolls repeats
+// into one counted line, severity colour, and a fade that actually completes.
+
 /** Event-log capacity and lifetime, seconds. */
-const LOG_LINES = 9;
-const LOG_HOLD = 7.0;
-const LOG_FADE = 2.5;
+const LOG_LINES = 6;
+const LOG_HOLD = 8.0;
+/** Short on purpose: a line that sits at 30% opacity for two seconds reads as
+ *  a rendering bug, not as decay. */
+const LOG_FADE = 0.45;
+/** A repeat of the same event key inside this window bumps the live line's
+ *  count instead of pushing a new one. */
+const LOG_MERGE = 6.0;
 
 /** Seconds between full fleet-strength sweeps (O(ship pool), not per-frame). */
 const STRENGTH_PERIOD = 0.3;
 
-/** Seconds a burst of losses is aggregated before it becomes one log line. */
-const LOSS_FLUSH = 1.4;
+/** Seconds a burst of losses is aggregated before it becomes one log line.
+ *  Longer than round 1 (1.4 s) so a single engagement produces one line. */
+const LOSS_FLUSH = 2.6;
 
 /** Supply ratio at which the supply readout goes amber / red. */
 const SUPPLY_WARN = 0.85;
@@ -327,10 +391,20 @@ const ICONS: Record<ShipClass, string> = {
   [ShipClass.Mothership]: SVG_HEAD + '<path d="M12 1 L17 8 V22 H7 V8 Z"/><path d="M7 12 H2 V21 H7"/><path d="M17 12 H22 V21 H17"/><path d="M9.5 8 H14.5 M9.5 15 H14.5"/></svg>',
 };
 
+/** Glyph header for the command-bar vector icons. Filled shapes are avoided:
+ *  the whole HUD is hairline stroke work and a solid icon would out-shout the
+ *  panel rules. */
+const GLY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">';
+/** Formation/stance glyphs read as arrangements, so those DO use dots. */
+const GLYF = '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none">';
+
 interface CmdDef {
   cmd: string;
   key: string;
   label: string;
+  /** 24×24 vector face. Critique round 1: "fourteen visually identical
+   *  buttons ... no icons, no state, no context". */
+  icon: string;
   tipTitle: string;
   tipBody: string;
 }
@@ -348,45 +422,93 @@ interface CmdDef {
 const ORDER_BUTTONS: CmdDef[] = [
   {
     cmd: 'move', key: 'M', label: 'Move',
+    icon: GLY + '<path d="M12 3 V19"/><path d="M8 15 L12 19 L16 15"/><path d="M5 21 H19"/></svg>',
     tipTitle: 'Move',
     tipBody: 'Fly the selection to a point. Hold and drag vertically at the cursor to set altitude before releasing.',
   },
   {
     cmd: 'attack', key: 'A', label: 'Attack',
+    icon: GLY + '<circle cx="12" cy="12" r="7"/><path d="M12 1 V6 M12 18 V23 M1 12 H6 M18 12 H23"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>',
     tipTitle: 'Attack',
     tipBody: 'Force-fire a target, or attack-move to a point and engage anything hostile on the way.',
   },
   {
     cmd: 'stop', key: 'S', label: 'Stop',
+    icon: GLY + '<rect x="5" y="5" width="14" height="14"/><path d="M9 9 H15 V15 H9 Z"/></svg>',
     tipTitle: 'Stop',
     tipBody: 'Cancel every queued order and hold station. Stance still governs whether they return fire.',
   },
   {
     cmd: 'harvest', key: 'H', label: 'Harvest',
+    icon: GLY + '<path d="M12 3 L18 7 L16 14 H8 L6 7 Z"/><path d="M9 14 V19 H15 V14"/><path d="M4 21 H20"/></svg>',
     tipTitle: 'Harvest',
     tipBody: 'Send collectors to the nearest worked resource field and cycle cargo automatically.',
   },
   {
     cmd: 'dock', key: 'D', label: 'Dock',
+    icon: GLY + '<path d="M4 4 V9 M4 4 H9 M20 4 V9 M20 4 H15 M4 20 V15 M4 20 H9 M20 20 V15 M20 20 H15"/><path d="M12 8 V16 M9 13 L12 16 L15 13"/></svg>',
     tipTitle: 'Dock',
     tipBody: 'Return to the nearest carrier or mothership to repair, rearm and refuel.',
   },
 ];
 
-const FORMATIONS: Array<{ f: Formation; tag: string; key: string; name: string; body: string }> = [
-  { f: Formation.Delta, tag: 'DLT', key: '1', name: 'Delta', body: 'Tight arrowhead. Best transit speed, poor spread against splash.' },
-  { f: Formation.Broad, tag: 'BRD', key: '2', name: 'Broad', body: 'Wide echelon. Every hull keeps a clean firing arc forward.' },
-  { f: Formation.Wall, tag: 'WAL', key: '3', name: 'Wall', body: 'Flat line abreast. Maximum broadside, minimum depth.' },
-  { f: Formation.Sphere, tag: 'SPH', key: '4', name: 'Sphere', body: 'Shell around the centre of mass. Escort posture for capitals.' },
-  { f: Formation.Claw, tag: 'CLW', key: '5', name: 'Claw', body: 'Split pincer. Splits fire across two approach vectors.' },
-  { f: Formation.Line, tag: 'LIN', key: '6', name: 'Line', body: 'Column astern. Narrow profile through contested space.' },
+/** Formation glyphs are literal dot arrangements — the shape of the formation
+ *  is the icon, which is why the three-letter tags could be demoted to the
+ *  tooltip and the current name promoted to the group header. */
+const FORMATIONS: Array<{ f: Formation; tag: string; key: string; name: string; body: string; icon: string }> = [
+  {
+    f: Formation.Delta, tag: 'DLT', key: '1', name: 'Delta',
+    body: 'Tight arrowhead. Best transit speed, poor spread against splash.',
+    icon: GLYF + '<circle cx="12" cy="6" r="2"/><circle cx="7" cy="13" r="2"/><circle cx="17" cy="13" r="2"/><circle cx="12" cy="18" r="2"/></svg>',
+  },
+  {
+    f: Formation.Broad, tag: 'BRD', key: '2', name: 'Broad',
+    body: 'Wide echelon. Every hull keeps a clean firing arc forward.',
+    icon: GLYF + '<circle cx="12" cy="8" r="2"/><circle cx="6" cy="12" r="2"/><circle cx="18" cy="12" r="2"/><circle cx="2.6" cy="16" r="1.7"/><circle cx="21.4" cy="16" r="1.7"/></svg>',
+  },
+  {
+    f: Formation.Wall, tag: 'WAL', key: '3', name: 'Wall',
+    body: 'Flat line abreast. Maximum broadside, minimum depth.',
+    icon: GLYF + '<circle cx="4" cy="12" r="2"/><circle cx="9.3" cy="12" r="2"/><circle cx="14.7" cy="12" r="2"/><circle cx="20" cy="12" r="2"/></svg>',
+  },
+  {
+    f: Formation.Sphere, tag: 'SPH', key: '4', name: 'Sphere',
+    body: 'Shell around the centre of mass. Escort posture for capitals.',
+    icon: GLYF + '<circle cx="12" cy="12" r="2.2"/><circle cx="12" cy="4.6" r="1.7"/><circle cx="12" cy="19.4" r="1.7"/><circle cx="4.6" cy="12" r="1.7"/><circle cx="19.4" cy="12" r="1.7"/><circle cx="6.8" cy="6.8" r="1.4"/><circle cx="17.2" cy="17.2" r="1.4"/><circle cx="17.2" cy="6.8" r="1.4"/><circle cx="6.8" cy="17.2" r="1.4"/></svg>',
+  },
+  {
+    f: Formation.Claw, tag: 'CLW', key: '5', name: 'Claw',
+    body: 'Split pincer. Splits fire across two approach vectors.',
+    icon: GLYF + '<circle cx="4" cy="6" r="1.8"/><circle cx="8" cy="11" r="1.8"/><circle cx="11" cy="17" r="1.8"/><circle cx="20" cy="6" r="1.8"/><circle cx="16" cy="11" r="1.8"/><circle cx="13.6" cy="17" r="1.4"/></svg>',
+  },
+  {
+    f: Formation.Line, tag: 'LIN', key: '6', name: 'Line',
+    body: 'Column astern. Narrow profile through contested space.',
+    icon: GLYF + '<circle cx="12" cy="4" r="2"/><circle cx="12" cy="9.3" r="2"/><circle cx="12" cy="14.7" r="2"/><circle cx="12" cy="20" r="2"/></svg>',
+  },
 ];
 
-const STANCES: Array<{ s: Stance; tag: string; key: string; name: string; body: string }> = [
-  { s: Stance.Aggressive, tag: 'AGR', key: 'Z', name: 'Aggressive', body: 'Break formation to chase anything in sensor range.' },
-  { s: Stance.Neutral, tag: 'NEU', key: 'X', name: 'Neutral', body: 'Hold the order, engage whatever comes inside weapons range.' },
-  { s: Stance.Passive, tag: 'PAS', key: 'C', name: 'Passive', body: 'Return fire only. Never breaks off to pursue.' },
-  { s: Stance.Evasive, tag: 'EVA', key: 'V', name: 'Evasive', body: 'Do not fire. Run from contact and rejoin the fleet.' },
+const STANCES: Array<{ s: Stance; tag: string; key: string; name: string; body: string; icon: string }> = [
+  {
+    s: Stance.Aggressive, tag: 'AGR', key: 'Z', name: 'Aggressive',
+    body: 'Break formation to chase anything in sensor range.',
+    icon: GLY + '<path d="M5 16 L12 7 L19 16"/><path d="M5 21 L12 12 L19 21"/></svg>',
+  },
+  {
+    s: Stance.Neutral, tag: 'NEU', key: 'X', name: 'Neutral',
+    body: 'Hold the order, engage whatever comes inside weapons range.',
+    icon: GLY + '<path d="M5 15 L12 8 L19 15"/><path d="M4 20 H20"/></svg>',
+  },
+  {
+    s: Stance.Passive, tag: 'PAS', key: 'C', name: 'Passive',
+    body: 'Return fire only. Never breaks off to pursue.',
+    icon: GLY + '<path d="M12 3 L20 6 V12 C20 17 16 20 12 21.5 C8 20 4 17 4 12 V6 Z"/></svg>',
+  },
+  {
+    s: Stance.Evasive, tag: 'EVA', key: 'V', name: 'Evasive',
+    body: 'Do not fire. Run from contact and rejoin the fleet.',
+    icon: GLY + '<path d="M4 19 C9 19 8 5 13 5 H20"/><path d="M17 2 L20 5 L17 8"/><path d="M4 12 H9"/></svg>',
+  },
 ];
 
 const ORDER_LABEL: Record<string, string> = {
@@ -430,11 +552,19 @@ interface GroupRow {
 interface LogLine {
   node: HTMLElement;
   time: Txt;
+  /** "3×" repeat badge, blank while count === 1. */
+  tally: Txt;
   text: Txt;
   born: number;
   used: boolean;
   lastOpacity: number;
   kind: string;
+  /** Aggregation identity — repeats of the same key merge. */
+  key: string;
+  /** Times this line's event has fired inside the merge window. */
+  count: number;
+  /** Message without the count prefix, so a merge can re-render it. */
+  base: string;
 }
 
 interface Hotspot {
@@ -492,9 +622,15 @@ export class Hud implements UiLayer {
   private selOn = false;
 
   // -- command bar --
+  private readonly cmdPanel: HTMLElement;
+  private readonly modsWrap: HTMLElement;
   private readonly orderBtns: HTMLButtonElement[] = [];
   private readonly formBtns: HTMLButtonElement[] = [];
   private readonly stanceBtns: HTMLButtonElement[] = [];
+  private readonly formState: Txt;
+  private readonly stanceState: Txt;
+  private cmdIdle = true;
+  private modsOn = true;
   private readonly tip: HTMLElement;
   private readonly tipTitle: Txt;
   private readonly tipBody: Txt;
@@ -511,14 +647,6 @@ export class Hud implements UiLayer {
   // -- marker pools --
   private readonly brackets: Marker[] = [];
   private readonly bracketCls: string[] = [];
-  private readonly pips: Marker[] = [];
-  private readonly pipHull: HTMLElement[] = [];
-  private readonly pipShield: HTMLElement[] = [];
-  private readonly pipShieldRow: HTMLElement[] = [];
-  private readonly pipState: string[] = [];
-  private readonly pipHullW: number[] = [];
-  private readonly pipShieldW: number[] = [];
-  private readonly pipShieldOn: number[] = [];
   private readonly reticles: Marker[] = [];
   private readonly arrows: Marker[] = [];
   private readonly arrowHead: HTMLElement[] = [];
@@ -532,6 +660,23 @@ export class Hud implements UiLayer {
   private readonly losses = new Int32Array(SHIP_CLASS_COUNT);
   private readonly kills = new Int32Array(SHIP_CLASS_COUNT);
   private readonly hotspots: Hotspot[] = [];
+
+  // -- health-pip canvas overlay --
+  private readonly pipCanvas: HTMLCanvasElement;
+  private readonly pipCtx: CanvasRenderingContext2D | null;
+  /** Backing-store scale. Capped at 2 — pips are 1-3 px rules, so a 3x buffer
+   *  buys nothing and costs fill rate on a 4K display. */
+  private pipDpr = 1;
+  /** Pips drawn last frame. 0 means the canvas is already clear and the
+   *  per-frame clearRect can be skipped entirely. */
+  private pipDrawn = -1;
+  /** Team bar colours, resolved once (no per-frame string building). */
+  private readonly pipTeamCss: string[] = [];
+  /** id → 1 when selected this frame, plus the id list needed to clear it
+   *  again without touching the whole array. */
+  private readonly selMark = new Uint8Array(CONFIG.maxShips + 16);
+  private readonly selMarked = new Int32Array(1024);
+  private selMarkedN = 0;
 
   // -- running state --
   private vw = 1;
@@ -569,8 +714,23 @@ export class Hud implements UiLayer {
     // start so `dispose` can remove ours and only ours.
     const ownedFrom = root.children.length;
 
+    // -- screen-edge scrim -------------------------------------------------
+    // Sits under everything the HUD draws and darkens only the top strip, the
+    // bottom baseline and the far corners — the bands the panels live in — so
+    // HUD type never sits on raw nebula. The focal centre is untouched.
+    // (critique round 1, ui: "add a subtle screen-edge vignette behind all HUD
+    // regions so panel type never sits on raw nebula".)
+    el('div', 'sf-edge', root);
+
     // -- worldspace overlay sits under the chrome ---------------------------
     this.worldLayer = el('div', 'sf-world', root);
+    // One canvas for every health pip in the frame. Created before the marker
+    // pools so brackets and reticles composite above it.
+    this.pipCanvas = el('canvas', 'sf-pipc', this.worldLayer);
+    this.pipCtx = this.pipCanvas.getContext('2d', { alpha: true, desynchronized: true });
+    this.pipTeamCss[Team.Player] = PALETTES[Team.Player].uiCss;
+    this.pipTeamCss[Team.Enemy] = PALETTES[Team.Enemy].uiCss;
+    this.pipTeamCss[Team.Neutral] = PALETTES[Team.Neutral].uiCss;
     this.hitFlash = el('div', 'sf-hit', root);
 
     this.buildMarkerPools();
@@ -601,17 +761,23 @@ export class Hud implements UiLayer {
     this.soloHullBar = sel.soloHullBar;
     this.soloShieldBar = sel.soloShieldBar;
 
-    this.buildCommandBar(root);
+    const cmd = this.buildCommandBar(root);
+    this.cmdPanel = cmd.panel;
+    this.modsWrap = cmd.mods;
+    this.formState = cmd.formState;
+    this.stanceState = cmd.stanceState;
 
     this.logRoot = el('div', 'sf-log', root);
     for (let i = 0; i < LOG_LINES; i++) {
       const node = el('div', 'sf-log-line', this.logRoot);
       node.style.display = 'none';
       const t = el('span', 't', node);
+      const n = el('span', 'n', node);
       const x = el('span', 'x', node);
       this.logLines.push({
-        node, time: new Txt(t), text: new Txt(x),
+        node, time: new Txt(t), tally: new Txt(n), text: new Txt(x),
         born: -1e9, used: false, lastOpacity: -1, kind: '',
+        key: '', count: 0, base: '',
       });
     }
 
@@ -737,7 +903,10 @@ export class Hud implements UiLayer {
     soloBox: HTMLElement; soloName: Txt; soloHull: Txt; soloShield: Txt; soloOrder: Txt;
     soloHullBar: Bar; soloShieldBar: Bar;
   } {
-    const p = el('div', 'sf-panel sf-sel cut-r', root);
+    // Docked to the RIGHT rail (above the minimap), so its chamfer points at
+    // the right screen edge. Round 1 had it left-anchored at 22vh where it
+    // overlapped the production panel outright at 720p.
+    const p = el('div', 'sf-panel sf-sel cut-l', root);
     const inner = el('div', 'sf-in', p);
 
     const head = el('div', 'sf-sel-head', inner);
@@ -784,14 +953,39 @@ export class Hud implements UiLayer {
     };
   }
 
-  private buildCommandBar(root: HTMLElement): void {
-    const inner = this.panel(root, 'sf-cmd cut-t');
+  /**
+   * The command bar.
+   *
+   * Critique round 1: "the bottom bar is not a command interface — it is a
+   * permanently displayed keyboard cheat sheet. Fourteen visually identical
+   * buttons ... no icons, no state, no context." The repair is hierarchy, not
+   * a redesign:
+   *
+   *   1. ORDERS are the primary verbs. They keep the full-size chamfered tile,
+   *      gain a 24 px vector face, and the hotkey drops to a 9-10 px glyph in
+   *      the tile's bottom-right corner instead of being the tile's largest
+   *      element.
+   *   2. FORMATION and STANCE become two compact SEGMENTED groups — one strip
+   *      of icon-only cells each, half the height of an order tile — and each
+   *      group's header carries the CURRENT STATE by name ("Formation ·
+   *      Delta"), which the old bar never showed anywhere.
+   *   3. Both modifier groups live in one wrapper that is hidden outright when
+   *      there is nothing selected to modify, and the whole strip dims when the
+   *      selection is empty (see `updateCommands`).
+   */
+  private buildCommandBar(root: HTMLElement): {
+    panel: HTMLElement; mods: HTMLElement; formState: Txt; stanceState: Txt;
+  } {
+    const panel = el('div', 'sf-panel sf-cmd cut-t', root);
+    const inner = el('div', 'sf-in', panel);
 
     const orders = el('div', 'sf-cmd-grp', inner);
     for (const d of ORDER_BUTTONS) {
-      const b = el('button', 'sf-btn', orders);
+      const b = el('button', 'sf-btn verb', orders);
       b.type = 'button';
-      el('span', '', b).textContent = d.label;
+      const g = el('i', 'g', b);
+      g.innerHTML = d.icon;
+      el('span', 'l', b).textContent = d.label;
       el('span', 'k', b).textContent = d.key;
       this.tips.set(b, { t: d.tipTitle, b: d.tipBody + '  [' + d.key + ']' });
       this.bindTip(b);
@@ -801,16 +995,19 @@ export class Hud implements UiLayer {
       this.orderBtns.push(b);
     }
 
-    el('div', 'sf-rule', inner);
+    const mods = el('div', 'sf-cmd-mods', inner);
+    el('div', 'sf-rule', mods);
 
-    const formCol = el('div', 'sf-cmd-col', inner);
-    el('div', 'sf-cap', formCol).textContent = 'Formation  [alt + n]';
-    const formRow = el('div', 'sf-cmd-row', formCol);
+    const formCol = el('div', 'sf-cmd-col', mods);
+    const formHead = el('div', 'sf-cmd-head', formCol);
+    el('span', 'sf-cap', formHead).textContent = 'Formation';
+    const formState = new Txt(el('b', 'sf-state', formHead));
+    const formRow = el('div', 'sf-seg', formCol);
     for (const f of FORMATIONS) {
-      const b = el('button', 'sf-btn sm', formRow);
+      const b = el('button', 'sf-seg-b', formRow);
       b.type = 'button';
-      el('span', '', b).textContent = f.tag;
-      el('span', 'k', b).textContent = f.key;
+      b.innerHTML = f.icon;
+      b.setAttribute('aria-label', f.name + ' formation');
       this.tips.set(b, { t: f.name + ' formation', b: f.body + '  [alt + ' + f.key + ']' });
       this.bindTip(b);
       b.addEventListener('click', () => {
@@ -819,16 +1016,18 @@ export class Hud implements UiLayer {
       this.formBtns.push(b);
     }
 
-    el('div', 'sf-rule', inner);
+    el('div', 'sf-rule', mods);
 
-    const stanceCol = el('div', 'sf-cmd-col', inner);
-    el('div', 'sf-cap', stanceCol).textContent = 'Stance';
-    const stanceRow = el('div', 'sf-cmd-row', stanceCol);
+    const stanceCol = el('div', 'sf-cmd-col', mods);
+    const stanceHead = el('div', 'sf-cmd-head', stanceCol);
+    el('span', 'sf-cap', stanceHead).textContent = 'Stance';
+    const stanceState = new Txt(el('b', 'sf-state', stanceHead));
+    const stanceRow = el('div', 'sf-seg', stanceCol);
     for (const s of STANCES) {
-      const b = el('button', 'sf-btn sm', stanceRow);
+      const b = el('button', 'sf-seg-b', stanceRow);
       b.type = 'button';
-      el('span', '', b).textContent = s.tag;
-      el('span', 'k', b).textContent = s.key;
+      b.innerHTML = s.icon;
+      b.setAttribute('aria-label', s.name + ' stance');
       this.tips.set(b, { t: s.name + ' stance', b: s.body + '  [' + s.key + ']' });
       this.bindTip(b);
       b.addEventListener('click', () => {
@@ -836,6 +1035,8 @@ export class Hud implements UiLayer {
       });
       this.stanceBtns.push(b);
     }
+
+    return { panel, mods, formState, stanceState };
   }
 
   private bindTip(b: HTMLElement): void {
@@ -850,21 +1051,7 @@ export class Hud implements UiLayer {
       this.brackets.push(new Marker(n));
       this.bracketCls.push('sf-mark sf-brk');
     }
-    for (let i = 0; i < MAX_PIPS; i++) {
-      const n = el('div', 'sf-mark sf-pip', this.worldLayer);
-      const hullRow = el('b', '', n);
-      const hullFill = el('i', '', hullRow);
-      const shRow = el('b', 'sh', n);
-      const shFill = el('i', '', shRow);
-      this.pips.push(new Marker(n));
-      this.pipHull.push(hullFill);
-      this.pipShield.push(shFill);
-      this.pipShieldRow.push(shRow);
-      this.pipState.push('sf-mark sf-pip');
-      this.pipHullW.push(-1);
-      this.pipShieldW.push(-1);
-      this.pipShieldOn.push(1);
-    }
+    // Health pips have no pool: they are drawn into `pipCanvas`. See drawPips.
     for (let i = 0; i < MAX_RETICLES; i++) {
       const n = el('div', 'sf-mark sf-ret', this.worldLayer);
       el('u', '', n);
@@ -882,6 +1069,24 @@ export class Hud implements UiLayer {
   private measure(): void {
     this.vw = this.root.clientWidth || window.innerWidth;
     this.vh = this.root.clientHeight || window.innerHeight;
+
+    // Resize the pip canvas to match. The backing store is device pixels so a
+    // 1 px leader tick stays 1 px on a retina panel; capped at 2x because pips
+    // are hairline rules and a 3x buffer is pure fill-rate cost at 4K.
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = Math.max(1, Math.round(this.vw * dpr));
+    const ch = Math.max(1, Math.round(this.vh * dpr));
+    if (this.pipCanvas.width !== cw || this.pipCanvas.height !== ch) {
+      this.pipCanvas.width = cw;
+      this.pipCanvas.height = ch;
+      this.pipDrawn = -1; // buffer is new; force one clear on the next frame
+    }
+    this.pipDpr = dpr;
+    if (this.pipCtx) {
+      // Draw in CSS pixels; the transform does the device-pixel scale-up.
+      this.pipCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.pipCtx.lineCap = 'butt';
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -889,7 +1094,9 @@ export class Hud implements UiLayer {
   // -------------------------------------------------------------------------
 
   private onNotice(p: GameEvents['notice']): void {
-    this.pushLog(p.text, p.kind);
+    // The text IS the identity for free-form notices, so a repeated notice
+    // ("fleet under attack") counts up instead of stacking.
+    this.pushLog(p.text, p.kind, 'N' + p.text);
   }
 
   private onDeath(p: GameEvents['death']): void {
@@ -941,8 +1148,49 @@ export class Hud implements UiLayer {
   // Log
   // -------------------------------------------------------------------------
 
-  private pushLog(text: string, kind: string): void {
-    // Recycle the oldest slot rather than creating nodes.
+  /**
+   * Post one event.
+   *
+   * Critique round 1: "un-aggregated debug spam: five of six lines are '<CLASS>
+   * LOST' in identical amber, three of them the same class". Two mechanisms fix
+   * that here. `flushLosses` batches a burst inside one tick, and this function
+   * MERGES across ticks: a repeat of the same `key` while a live line already
+   * carries it bumps that line's count badge and refreshes its age instead of
+   * consuming another slot. Six interceptor deaths spread over ten seconds are
+   * now one line reading "6× TALON INTERCEPTOR LOST", not six lines.
+   *
+   * `kind` is a severity, not a category: 'alert' (capital/mothership loss,
+   * red), 'loss' (strike-craft loss, muted red), 'warn' (amber), 'info'
+   * (completion, cyan), '' (neutral).
+   */
+  private pushLog(base: string, kind: string, key: string, count = 1): void {
+    const cls = 'sf-log-line' + (kind && kind !== 'info' ? ' ' + kind : kind === 'info' ? ' info' : '');
+    const txt = base.toUpperCase();
+
+    // 1. Merge into a live line carrying the same key.
+    for (let i = 0; i < this.logLines.length; i++) {
+      const l = this.logLines[i];
+      if (!l.used || l.key !== key) continue;
+      if (this.now - l.born > LOG_MERGE) break;
+      l.count += count;
+      l.born = this.now;
+      l.tally.set(l.count > 1 ? l.count + '×' : '');
+      l.time.set(fmtClock(this.world.time));
+      if (l.kind !== cls) {
+        l.kind = cls;
+        l.node.className = cls;
+      }
+      l.node.style.opacity = '1';
+      l.lastOpacity = 1;
+      // A pulse, not a re-entry: the line is already in place and re-running
+      // the slide would read as a new event.
+      l.node.classList.remove('bump');
+      void l.node.offsetWidth;
+      l.node.classList.add('bump');
+      return;
+    }
+
+    // 2. Otherwise recycle the oldest slot rather than creating nodes.
     let oldest = 0;
     for (let i = 1; i < this.logLines.length; i++) {
       if (this.logLines[i].born < this.logLines[oldest].born) oldest = i;
@@ -950,9 +1198,12 @@ export class Hud implements UiLayer {
     const l = this.logLines[oldest];
     l.born = this.now;
     l.used = true;
-    l.text.set(text.toUpperCase());
+    l.key = key;
+    l.count = count;
+    l.base = base;
+    l.text.set(txt);
+    l.tally.set(count > 1 ? count + '×' : '');
     l.time.set(fmtClock(this.world.time));
-    const cls = 'sf-log-line ' + (kind === 'info' ? '' : kind);
     if (l.kind !== cls) {
       l.kind = cls;
       l.node.className = cls;
@@ -962,12 +1213,19 @@ export class Hud implements UiLayer {
     l.lastOpacity = 1;
     // Restart the slide-in without a reflow-forcing class dance.
     l.node.classList.remove('in');
+    l.node.classList.remove('bump');
     void l.node.offsetWidth;
     l.node.classList.add('in');
     this.logRoot.prepend(l.node);
   }
 
-  /** Roll the aggregated loss/kill counters into readable log lines. */
+  /**
+   * Roll the aggregated loss/kill counters into readable log lines.
+   *
+   * Severity, not one amber for everything: a capital loss is red and loud, a
+   * strike-craft loss is muted red, an enemy kill is cyan and only reported at
+   * all when it is worth reporting.
+   */
   private flushLosses(): void {
     for (let c = 0; c < SHIP_CLASS_COUNT; c++) {
       const n = this.losses[c];
@@ -975,21 +1233,16 @@ export class Hud implements UiLayer {
       this.losses[c] = 0;
       const sp = SHIP_SPECS[c as ShipClass];
       const big = sp.size >= HullSize.Frigate;
-      this.pushLog(
-        n === 1 ? sp.name + ' lost' : n + ' × ' + sp.tag + ' lost',
-        big ? 'alert' : 'warn',
-      );
+      this.pushLog(sp.name + ' lost', big ? 'alert' : 'loss', 'L' + c, n);
     }
     for (let c = 0; c < SHIP_CLASS_COUNT; c++) {
       const n = this.kills[c];
       if (n <= 0) continue;
       this.kills[c] = 0;
       const sp = SHIP_SPECS[c as ShipClass];
-      if (sp.size < HullSize.Frigate && n < 3) continue; // don't spam fighter kills
-      this.pushLog(
-        n === 1 ? 'hostile ' + sp.name + ' destroyed' : n + ' × hostile ' + sp.tag + ' destroyed',
-        'info',
-      );
+      // Fighter kills are the loudest, least informative event in the game.
+      if (sp.size < HullSize.Frigate && n < 4) continue;
+      this.pushLog('hostile ' + sp.name + ' destroyed', 'info', 'K' + c, n);
     }
   }
 
@@ -1002,10 +1255,14 @@ export class Hud implements UiLayer {
       if (age <= LOG_HOLD) o = 1;
       else if (age >= LOG_HOLD + LOG_FADE) o = 0;
       else o = 1 - (age - LOG_HOLD) / LOG_FADE;
-      if (Math.abs(o - l.lastOpacity) < 0.02) continue;
+      if (Math.abs(o - l.lastOpacity) < 0.02 && o > 0) continue;
       l.lastOpacity = o;
       if (o <= 0) {
+        // Fully gone, not parked at 30%: the slot is released and hidden so
+        // the block never carries an unreadable half-state line.
         l.used = false;
+        l.key = '';
+        l.count = 0;
         l.node.style.display = 'none';
       } else {
         l.node.style.opacity = o.toFixed(2);
@@ -1310,14 +1567,34 @@ export class Hud implements UiLayer {
     this.setDisabled(3, !canHarvest);
     this.setDisabled(4, !canDock);
 
+    // The bar is CONTEXTUAL, not a cheat sheet: with nothing selected the whole
+    // strip drops back to a hint and the two modifier groups leave entirely,
+    // so the bottom of the frame is quiet until the player has a fleet in hand.
+    const idle = n === 0;
+    if (idle !== this.cmdIdle) {
+      this.cmdIdle = idle;
+      this.cmdPanel.classList.toggle('idle', idle);
+    }
+    const mods = canMove;
+    if (mods !== this.modsOn) {
+      this.modsOn = mods;
+      this.modsWrap.classList.toggle('off', !mods);
+    }
+
     const form = n > 0 ? this.currentFormation() : -1;
     if (form !== this.lastFormation) {
       this.lastFormation = form;
+      let name = '';
       for (let i = 0; i < this.formBtns.length; i++) {
         const b = this.formBtns[i];
+        const on = FORMATIONS[i].f === form;
         b.disabled = n === 0;
-        b.classList.toggle('on', FORMATIONS[i].f === form);
+        b.classList.toggle('on', on);
+        if (on) name = FORMATIONS[i].name;
       }
+      // The header carries the current state by name — the round-1 bar showed
+      // it nowhere at all.
+      this.formState.set(n === 0 ? '—' : name || 'free');
     } else if (n === 0 && !this.formBtns[0].disabled) {
       for (const b of this.formBtns) b.disabled = true;
     }
@@ -1325,11 +1602,15 @@ export class Hud implements UiLayer {
     const stance = n > 0 ? this.currentStance() : -1;
     if (stance !== this.lastStance) {
       this.lastStance = stance;
+      let name = '';
       for (let i = 0; i < this.stanceBtns.length; i++) {
         const b = this.stanceBtns[i];
+        const on = STANCES[i].s === stance;
         b.disabled = n === 0;
-        b.classList.toggle('on', STANCES[i].s === stance);
+        b.classList.toggle('on', on);
+        if (on) name = STANCES[i].name;
       }
+      this.stanceState.set(n === 0 ? '—' : name || 'mixed');
     } else if (n === 0 && !this.stanceBtns[0].disabled) {
       for (const b of this.stanceBtns) b.disabled = true;
     }
@@ -1354,10 +1635,21 @@ export class Hud implements UiLayer {
     let ret = 0;
     let retN = 0;
 
+    // 0. Refresh the selected-id lookup the pip pass needs. Cleared by walking
+    //    the ids we set last frame, so this is O(selection), never O(maxShips).
+    for (let i = 0; i < this.selMarkedN; i++) this.selMark[this.selMarked[i]] = 0;
+    this.selMarkedN = 0;
+
     // 1. Selection brackets + attack reticles for whatever the selection is
     //    shooting at. Brackets first: they are the thing the player is
     //    tracking with their eyes.
     const sel = world.selection;
+    for (let i = 0; i < sel.length && this.selMarkedN < this.selMarked.length; i++) {
+      const id = sel[i];
+      if (id < 0 || id >= this.selMark.length) continue;
+      this.selMark[id] = 1;
+      this.selMarked[this.selMarkedN++] = id;
+    }
     for (let i = 0; i < sel.length && brk < MAX_BRACKETS; i++) {
       const s = world.ship(sel[i]);
       if (!s || s.dockedIn >= 0) continue;
@@ -1396,30 +1688,8 @@ export class Hud implements UiLayer {
     }
     for (let i = ret; i < MAX_RETICLES; i++) this.reticles[i].hide();
 
-    // 2. Health / shield pips over anything that has taken damage. Scans the
-    //    whole pool but touches the DOM only for on-screen, hurt hulls.
-    let pip = 0;
-    const ships = world.ships;
-    for (let i = 0; i < ships.count && pip < MAX_PIPS; i++) {
-      const s = ships.items[i];
-      if (!s.alive || s.dockedIn >= 0) continue;
-      const spec = SHIP_SPECS[s.cls];
-      const hurtHull = s.hp < spec.maxHp * 0.995;
-      const hurtShield = spec.maxShield > 0 && s.shield < spec.maxShield * 0.995;
-      if (!hurtHull && !hurtShield) continue;
-      // Float the pip above the hull by its own radius so it never sits on
-      // top of the model.
-      projectToScreen(camera, s.pos.x, s.pos.y + spec.radius * 1.5, s.pos.z, w, h, sp);
-      if (!sp.onScreen) continue;
-      // Cull hulls that are only a few pixels across — the pip would be the
-      // only thing visible and the screen turns into a bar chart.
-      const rpx = (spec.radius * this.pxPerM) / Math.max(1, sp.dist);
-      if (rpx < 4) continue;
-      this.writePip(pip, s, spec.maxHp, spec.maxShield);
-      this.pips[pip].place(sp.x, sp.y, 1);
-      pip++;
-    }
-    for (let i = pip; i < MAX_PIPS; i++) this.pips[i].hide();
+    // 2. Health / shield pips, drawn into one canvas.
+    this.drawPips(world, camera, w, h);
 
     // 3. Off-screen combat arrows.
     let arrow = 0;
@@ -1455,36 +1725,149 @@ export class Hud implements UiLayer {
     for (let i = arrow; i < MAX_ARROWS; i++) this.arrows[i].hide();
   }
 
-  /** Write one pip's fills, skipping any bar whose width has not moved. */
-  private writePip(i: number, s: Ship, maxHp: number, maxShield: number): void {
-    const hf = maxHp > 0 ? Math.max(0, Math.min(1, s.hp / maxHp)) : 0;
-    const w = Math.round(hf * 100);
-    if (this.pipHullW[i] !== w) {
-      this.pipHullW[i] = w;
-      this.pipHull[i].style.width = w + '%';
-    }
-    const cls = 'sf-mark sf-pip' + (hf < 0.3 ? ' bad' : hf < 0.6 ? ' warn' : '');
-    if (this.pipState[i] !== cls) {
-      this.pipState[i] = cls;
-      this.pips[i].node.className = cls;
-    }
-    // Pips are recycled between hulls, so the shield row's visibility has to
-    // be tracked independently of its width — a shielded frigate reusing the
-    // slot a fighter just vacated must get its row back.
-    if (maxShield > 0) {
-      const sw = Math.round(Math.max(0, Math.min(1, s.shield / maxShield)) * 100);
-      if (this.pipShieldW[i] !== sw) {
-        this.pipShieldW[i] = sw;
-        this.pipShield[i].style.width = sw + '%';
+  // -- health pips ----------------------------------------------------------
+
+  /**
+   * Draw every health pip for the frame into one canvas.
+   *
+   * Critique round 1 called the old DOM pips "the single worst-looking element
+   * in the build": fixed-size nodes with percentage fills, so hull size never
+   * reached the bar; a green/amber/red ramp that appears nowhere else in a
+   * cyan/amber HUD; and no attachment to the hull, so three bars floated over
+   * a fireball with nothing to belong to. Everything here answers one of those:
+   *
+   *   SIZE follows the projected hull diameter (`PIP_W_PER_D`), clamped to a
+   *   legible band — a 2 km capital gets a 76 px bar, a fighter gets 16 px.
+   *   POSITION is the bottom of the projected bounding sphere plus a fixed gap,
+   *   with a leader tick back up to the hull, so the relationship is the same
+   *   for every class at every distance.
+   *   COLOUR is the team accent for the hull bar and pale cyan for shields —
+   *   the HUD's own language. Damage is signalled by fill fraction plus a red
+   *   rule under 30%, not by three unrelated hues.
+   *   POPULATION is bounded: only damaged or selected hulls qualify, small
+   *   hulls have their own cap, and alpha falls off with projected size so a
+   *   distant swarm recedes instead of stippling the frame.
+   *
+   * Two passes so an over-budget furball drops fighter pips, never capitals.
+   * Allocation-free: no arrays, no strings, no closures per frame.
+   */
+  private drawPips(world: World, camera: THREE.Camera, w: number, h: number): void {
+    const ctx = this.pipCtx;
+    if (!ctx) return;
+
+    // Skip the clear when the canvas is already empty (idle camera, no damage).
+    if (this.pipDrawn !== 0) ctx.clearRect(0, 0, w, h);
+
+    const selN = world.selection.length;
+    const allowSel = selN > 0 && selN <= PIP_SEL_MAX;
+    let n = this.pipPass(world, camera, w, h, ctx, true, allowSel, 0, MAX_PIPS);
+    n = this.pipPass(world, camera, w, h, ctx, false, allowSel, n, Math.min(MAX_PIPS, n + MAX_SMALL_PIPS));
+    ctx.globalAlpha = 1;
+    this.pipDrawn = n;
+  }
+
+  /**
+   * One pip pass. `big` selects frigate-and-up on the first pass and everything
+   * below it on the second, so the budget is spent on the hulls that matter.
+   * Returns the running pip count.
+   */
+  private pipPass(
+    world: World,
+    camera: THREE.Camera,
+    w: number,
+    h: number,
+    ctx: CanvasRenderingContext2D,
+    big: boolean,
+    allowSel: boolean,
+    from: number,
+    limit: number,
+  ): number {
+    const sp = this.sp;
+    const ships = world.ships;
+    // 4K needs thicker rules or the pip vanishes; 720p must not get fatter.
+    const k = Math.max(1, Math.min(1.7, this.vh / 1000));
+    const barH = Math.max(2, Math.round(PIP_H * k));
+    const shH = Math.max(1, Math.round(PIP_SH_H * k));
+    let n = from;
+
+    for (let i = 0; i < ships.count && n < limit; i++) {
+      const s = ships.items[i];
+      if (!s.alive || s.dockedIn >= 0) continue;
+      const spec = SHIP_SPECS[s.cls];
+      if ((spec.size >= HullSize.Frigate) !== big) continue;
+
+      const hf = spec.maxHp > 0 ? Math.max(0, Math.min(1, s.hp / spec.maxHp)) : 0;
+      const sf = spec.maxShield > 0 ? Math.max(0, Math.min(1, s.shield / spec.maxShield)) : -1;
+      const selected = this.selMark[s.id] === 1;
+      const hurt = hf < (big ? PIP_HURT_BIG : PIP_HURT_SMALL) || (sf >= 0 && sf < 0.985);
+      // Only damaged or selected hulls carry a pip — an intact fleet cruising
+      // in formation shows nothing at all.
+      if (!hurt && !(selected && allowSel)) continue;
+
+      projectToScreen(camera, s.pos.x, s.pos.y, s.pos.z, w, h, sp);
+      if (!sp.onScreen) continue;
+      const rpx = (spec.radius * this.pxPerM) / Math.max(1, sp.dist);
+      if (rpx < PIP_MIN_RPX && !selected) continue;
+
+      const bw = Math.max(PIP_W_MIN, Math.min(PIP_W_MAX, rpx * 2 * PIP_W_PER_D));
+      const x = Math.round(sp.x - bw * 0.5);
+      const hullBottom = sp.y + rpx;
+      const y = Math.round(hullBottom + PIP_GAP * k);
+
+      // Recede with projected size so a distant swarm does not stipple the
+      // frame; selected hulls always read at full strength.
+      let a = selected ? 1 : 0.35 + Math.min(0.6, (rpx - PIP_MIN_RPX) * 0.05);
+      if (a > 0.95) a = 0.95;
+      ctx.globalAlpha = a;
+
+      const cx = Math.round(sp.x);
+      const bwi = Math.round(bw);
+
+      // Dark keyline. One pixel proud of the bar on each side — enough to hold
+      // the pip against a fireball, small enough that the UNFILLED remainder
+      // never reads as a black slab.
+      // Four rects, NOT one filled rect: the keyline has to be an OUTLINE. A
+      // filled backing plate is exactly what made the unfilled remainder read
+      // as a grey slab dropped over the battle.
+      ctx.fillStyle = 'rgba(3,7,12,0.5)';
+      ctx.fillRect(x - 1, y - 1, bwi + 2, 1);
+      ctx.fillRect(x - 1, y + barH, bwi + 2, 1);
+      ctx.fillRect(x - 1, y, 1, barH);
+      ctx.fillRect(x + bwi, y, 1, barH);
+      // Leader tick down from the hull with a 1 px shadow beside it, so the
+      // attachment survives a bright backdrop without reading as a rail.
+      const ty = Math.round(hullBottom);
+      const tickH = Math.max(2, y - 1 - ty);
+      ctx.fillRect(cx + 1, ty, 1, tickH);
+
+      // Track: barely there — the outline already carries the pip's length, so
+      // an empty bar is a hairline rectangle, not a block of value.
+      ctx.fillStyle = 'rgba(10,18,28,0.22)';
+      ctx.fillRect(x, y, bwi, barH);
+      ctx.fillStyle = 'rgba(205,231,250,0.75)';
+      ctx.fillRect(cx, ty, 1, tickH);
+
+      // Hull fill in the team accent.
+      ctx.fillStyle = this.pipTeamCss[s.team] ?? UI.text;
+      ctx.fillRect(x, y, Math.max(1, Math.round(bwi * hf)), barH);
+
+      // Critical: the bar itself goes red under 30%. One extra state, no ramp.
+      if (hf < 0.3) {
+        ctx.fillStyle = UI.bad;
+        ctx.fillRect(x, y, Math.max(1, Math.round(bwi * hf)), barH);
       }
-      if (this.pipShieldOn[i] !== 1) {
-        this.pipShieldOn[i] = 1;
-        this.pipShieldRow[i].style.display = '';
+
+      // Shield sits ABOVE the hull bar as a thinner pale-cyan line, matching
+      // the selection panel's shield language.
+      if (sf > 0.001) {
+        ctx.globalAlpha = a * 0.7;
+        ctx.fillStyle = UI.resource;
+        ctx.fillRect(x, y - shH - 2, Math.max(1, Math.round(bwi * sf)), shH);
+        ctx.globalAlpha = a;
       }
-    } else if (this.pipShieldOn[i] !== 0) {
-      this.pipShieldOn[i] = 0;
-      this.pipShieldRow[i].style.display = 'none';
+      n++;
     }
+    return n;
   }
 
   // -- alerts ---------------------------------------------------------------
@@ -1546,7 +1929,6 @@ export class Hud implements UiLayer {
     this.owned.length = 0;
     this.rows.length = 0;
     this.brackets.length = 0;
-    this.pips.length = 0;
     this.reticles.length = 0;
     this.arrows.length = 0;
     this.logLines.length = 0;

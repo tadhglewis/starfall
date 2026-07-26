@@ -204,6 +204,8 @@ export class Controls {
   private gizmoActive = false;
   /** Ship / rock the RMB press landed on, resolved once at press time. */
   private orderShip = -1;
+  /** True while F-follow is latched; see `trackFollow`. */
+  private following = false;
   private orderRock = -1;
 
   // -- keyboard ------------------------------------------------------------
@@ -324,9 +326,52 @@ export class Controls {
 
     this.stepTapTimers(h);
     this.driveCamera(h);
+    this.trackFollow();
     this.updateHover();
     this.updateGizmo();
     if (this.bandActive) this.updateBandRect();
+  }
+
+  /**
+   * Keep the camera on the selection while follow is latched by F.
+   *
+   * Aims at the live centroid rather than re-framing, so the player keeps
+   * whatever orbit distance and angle they had — following must not fight the
+   * camera, only translate it. Orbiting is deliberately NOT a cancel: swinging
+   * around a fleet you are following is exactly what you want to do.
+   */
+  private trackFollow(): void {
+    if (!this.following) return;
+    const sel = this.world.selection;
+    if (sel.length === 0) {
+      this.following = false;
+      return;
+    }
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    let n = 0;
+    for (let i = 0; i < sel.length; i++) {
+      const s = this.world.ship(sel[i]);
+      if (!s || s.dockedIn >= 0) continue;
+      x += s.pos.x;
+      y += s.pos.y;
+      z += s.pos.z;
+      n++;
+    }
+    if (n === 0) {
+      this.following = false;
+      return;
+    }
+    this.cam.moveTo(x / n, y / n, z / n);
+  }
+
+  /**
+   * Drop the follow latch. Called by anything that means "I am driving the
+   * camera myself now" — panning, a minimap jump, or clearing the selection.
+   */
+  stopFollow(): void {
+    this.following = false;
   }
 
   /** Promote held command keys into pan keys once they pass the tap window. */
@@ -359,6 +404,8 @@ export class Controls {
     if (right !== 0 || fwd !== 0) {
       // Normalise the diagonal so corner-panning is not 41% faster.
       const inv = right !== 0 && fwd !== 0 ? Math.SQRT1_2 : 1;
+      // Panning means the player is driving the camera; drop the F-follow latch.
+      this.following = false;
       this.cam.panAxisRate(right * inv, fwd * inv, dt);
     }
 
@@ -378,6 +425,7 @@ export class Controls {
       if (this.curY < m) ey = 1 - this.curY / m;
       else if (this.curY > this.rh - m) ey = -(1 - (this.rh - this.curY) / m);
       if (ex !== 0 || ey !== 0) {
+        this.following = false;
         this.cam.panAxisRate(clamp(ex, -1, 1), clamp(ey, -1, 1), dt, INPUT.edgeRate);
       }
     }
@@ -495,13 +543,39 @@ export class Controls {
     if (this.mode === 'orbit') {
       this.cam.orbitByPixels(dx, dy);
     } else if (this.mode === 'pan') {
+      this.following = false;
       this.cam.panByPixels(dx, dy);
     } else if (this.mode === 'order') {
-      // The move disc arms on vertical travel only — a horizontal wobble while
-      // clicking an enemy must not turn the order into a 3D move.
-      if (!this.gizmoActive && this.orderShip < 0) {
+      // Right-button drag is overloaded, split by the dominant axis:
+      //
+      //   vertical   -> the Homeworld move disc, lifting the destination off
+      //                 the movement plane. Armed on vertical travel only so a
+      //                 horizontal wobble while clicking an enemy cannot turn
+      //                 the order into a 3D move.
+      //   horizontal -> orbit the camera, which is what players reach for first
+      //                 and what the rig otherwise only offered on the middle
+      //                 button or Alt+left.
+      //
+      // Whichever axis crosses its threshold first claims the gesture for the
+      // rest of the drag, so the two can never fight. Claiming it for the orbit
+      // also cancels the pending order — releasing after an orbit must not
+      // teleport the fleet to wherever the cursor ended up.
+      if (!this.gizmoActive) {
+        const tx = this.curX - this.downX;
         const ty = this.curY - this.downY;
-        if (ty * ty > INPUT.gizmoPixels * INPUT.gizmoPixels) {
+        const thresh = INPUT.gizmoPixels * INPUT.gizmoPixels;
+        if (tx * tx > thresh && tx * tx > ty * ty) {
+          // Horizontal claims the orbit unconditionally — including when the
+          // press landed on a hull. Wanting to swing the camera around a ship
+          // you are looking at is the common case, and switching the mode is
+          // itself the cancellation: `onPointerUp` only commits an order while
+          // the mode is still 'order'.
+          this.mode = 'orbit';
+          this.cam.setDragging(true);
+          this.cam.orbitByPixels(dx, dy);
+        } else if (this.orderShip < 0 && ty * ty > thresh) {
+          // Vertical over empty space arms the move disc. Over a hull it does
+          // nothing: the player is clicking a target, not dialling an altitude.
           this.gizmoActive = true;
           this.cam.setDragging(true);
         }
@@ -1127,8 +1201,17 @@ export class Controls {
       case 'KeyF':
         e.preventDefault();
         if (sel.length === 0) return;
-        if (shift) this.cam.focusOn(sel[0], this.world);
-        else this.cam.frame(sel, this.world);
+        if (shift) {
+          this.cam.focusOn(sel[0], this.world);
+          this.following = false;
+        } else {
+          // F frames the selection AND latches follow, so the camera keeps the
+          // fleet in frame as it flies. Framing once and then letting the ships
+          // sail out of shot is what "focus" was doing before, which is not what
+          // the verb means in any RTS.
+          this.cam.frame(sel, this.world);
+          this.following = true;
+        }
         return;
 
       case 'KeyM':

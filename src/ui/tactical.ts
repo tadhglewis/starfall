@@ -149,6 +149,15 @@ export class TacticalOverlay implements UiLayer {
     this.miniCtx = mc;
     this.frame.appendChild(this.mini);
 
+    // The minimap is the one part of this layer that ACCEPTS input: clicking or
+    // dragging on it jumps the camera, which is the whole point of having a plan
+    // view in an RTS. Everything else in the overlay stays pointer-transparent.
+    this.mini.style.pointerEvents = 'auto';
+    this.mini.style.cursor = 'crosshair';
+    this.mini.addEventListener('pointerdown', this.onMiniPointer);
+    this.mini.addEventListener('pointermove', this.onMiniPointer);
+    this.mini.addEventListener('contextmenu', (e) => e.preventDefault());
+
     container.appendChild(this.full);
     container.appendChild(this.banner);
     container.appendChild(this.frame);
@@ -206,7 +215,48 @@ export class TacticalOverlay implements UiLayer {
     }
   }
 
+  /**
+   * Called when the player clicks or drags on the corner minimap, with the
+   * world-space point under the cursor on the y = 0 plane.
+   *
+   * Assigned by the integrator; the overlay itself never moves the camera, so
+   * this module keeps its "never mutates the world" property.
+   */
+  onMinimapJump: ((x: number, y: number, z: number) => void) | null = null;
+
+  /**
+   * Convert a minimap pointer event into a world point and report it.
+   *
+   * Shares the exact projection `drawMini` uses — centre of the canvas is the
+   * origin and the usable radius is `CONFIG.mapRadius` inset by the 6 px frame —
+   * so the point the player clicks is the point the camera goes to. Handles both
+   * the initial press and drags (buttons held) so scrubbing across the map
+   * sweeps the camera.
+   */
+  private onMiniPointer = (e: PointerEvent): void => {
+    if (e.type === 'pointermove' && e.buttons === 0) return;
+    e.preventDefault();
+    if (!this.onMinimapJump) return;
+    const r = this.mini.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return;
+    const S = MINIMAP_PX;
+    const c = S * 0.5;
+    const scale = (S * 0.5 - 6) / CONFIG.mapRadius;
+    // Pointer -> canvas CSS pixels -> the drawMini plot space.
+    const px = ((e.clientX - r.left) / r.width) * S;
+    const py = ((e.clientY - r.top) / r.height) * S;
+    const wx = (px - c) / scale;
+    const wz = (py - c) / scale;
+    // Clamp into the battlespace so a click on the frame corner is still valid.
+    const d = Math.hypot(wx, wz);
+    const lim = CONFIG.mapRadius;
+    const k = d > lim ? lim / d : 1;
+    this.onMinimapJump(wx * k, 0, wz * k);
+  };
+
   dispose(): void {
+    this.mini.removeEventListener('pointerdown', this.onMiniPointer);
+    this.mini.removeEventListener('pointermove', this.onMiniPointer);
     this.full.remove();
     this.frame.remove();
     this.banner.remove();

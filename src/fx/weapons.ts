@@ -79,15 +79,36 @@ import { P, type ParticleSystem } from './particles';
  *  lance passes close to the camera; a flat quad would visibly pivot. */
 const BEAM_SEGS = 14;
 
-/** Minimum angular half-width of a tracer / beam, radians. Below roughly this a
- *  bolt is sub-pixel and a firefight reads as empty space. ~0.0013 rad is a
- *  little under 2 px at 1080p / 45 deg. */
-const MIN_ANGLE = 0.0013;
+/**
+ * Minimum angular half-width of a tracer, radians. Below roughly this a bolt is
+ * sub-pixel and a firefight reads as empty space. At the 45 deg vertical FOV
+ * this build uses, 1 px is ~7.7e-4 rad at 1080p, so 0.0018 is ~2.3 px
+ * half-width; the sheath lobe reaches ~1.3 half-widths, i.e. a 6 px line.
+ *
+ * CRITIQUE ROUND 2 (weapons.ts, blocker) asked to "raise MIN_ANGLE_BODY ... so a
+ * bolt at 3 km is at least 40 px LONG". That budget is deliberately NOT spent on
+ * width: measured on verify/ref/hw244160_3.jpg the reference tracers are 4-6 px
+ * ACROSS and 400-1400 px ALONG. Width stays near 6 px and the whole increase
+ * goes into `WeaponLook.minLen` below. A fatter core is what made round 1's
+ * bolts read as lozenges in the first place.
+ */
+const MIN_ANGLE = 0.0018;
+
+/**
+ * Minimum angular HALF-width of a beam, radians. Beams are a separate floor from
+ * tracers because they are the money shot: 0.0085 rad is ~11 px half-core, so an
+ * ion lance at any range is a ~30 px bar of light inside a ~180 px glow.
+ *
+ * CRITIQUE ROUND 2: "make beams genuinely enormous and dominant when they fire" —
+ * verify/ref/hw244160_2.jpg's beam is ~60 px across and spans 1200 px. The old
+ * floor (MIN_ANGLE * 1.15 = 0.0018 rad) drew a 5 px hairline.
+ */
+const MIN_ANGLE_BEAM = 0.0085;
 
 /** Minimum angular length of a missile body, radians — same argument, applied to
  *  the dart mesh, and capped so it never inflates into a flying bus. */
-const MIN_ANGLE_BODY = 0.0075;
-const BODY_MAX_INFLATE = 3.0;
+const MIN_ANGLE_BODY = 0.011;
+const BODY_MAX_INFLATE = 4.2;
 
 /** Instance capacities. Tracers must cover the whole projectile pool. */
 const CAP_TRACER = CONFIG.maxProjectiles;
@@ -107,10 +128,10 @@ const ORDER_BEAM = 19;
 const ORDER_FLARE = 22;
 
 /** Ember hue that warm weapons are tinted toward, linear RGB. */
-const EMBER_R = 1.0, EMBER_G = 0.44, EMBER_B = 0.13;
+const EMBER_R = 1.0, EMBER_G = 0.26, EMBER_B = 0.04;
 
 /** Max smoke puffs a single missile may lay down in one frame (spike guard). */
-const TRAIL_BUDGET = 6;
+const TRAIL_BUDGET = 16;
 
 /** Flare sprite variants — see the fragment shader. */
 const FLARE_CORE = 0;
@@ -122,20 +143,63 @@ const FLARE_RING = 3;
 // Per-weapon art direction
 // ---------------------------------------------------------------------------
 
-/** Everything the look of one weapon kind needs, in one row. */
+/**
+ * Everything the look of one weapon kind needs, in one row.
+ *
+ * CRITIQUE ROUND 1 (weapons.ts, blocker): "zero readable tracers ... ~30
+ * identical soft white-orange capsules with no hot core and no colour
+ * separation by weapon type". Four axes now separate the kinds, and every one
+ * of them is legible at battle range:
+ *
+ *   LENGTH     `streak` x muzzle velocity, floored by `minLen` in ANGLE, so a
+ *              massdriver slug is a 200 m lance and a flak shell is a stub —
+ *              and both stay that ratio however far the camera is.
+ *   THICKNESS  `width` / `widthAng`: flak is four times the core width of a
+ *              pulse bolt at the same range.
+ *   COLOUR     `mix*` + `sat`: each kind pulls the team hue toward its own
+ *              chroma target and is then re-saturated, so gold slugs, cyan
+ *              repeater bolts, orange flak and violet plasma never collapse to
+ *              the same white-orange.
+ *   BEHAVIOUR  `tail` sets how fast the streak bleeds off behind the round.
+ */
 interface WeaponLook {
-  /** Tracer core radius, metres. */
+  /** Tracer core HALF-WIDTH, metres (world-space, close range). */
   width: number;
+  /** Minimum angular core half-width, in units of `MIN_ANGLE`. */
+  widthAng: number;
   /** Seconds of travel the streak spans — the stretch is `speed * streak`. */
   streak: number;
+  /**
+   * Minimum angular HALF-length, radians. This is what makes a tracer a LINE.
+   *
+   * It also, with `widthAng`, DEFINES the kind's aspect ratio: the shader clamps
+   * the core width to `halfLen * (widthAng * MIN_ANGLE / minLen)`, so a
+   * massdriver slug holds ~50:1 and a flak stub ~4:1 at every distance, near or
+   * far. Critique round 2: "the reference tracers are constant-width rules with
+   * a hard tail cut, and that constancy is precisely what separates a shot from
+   * an exhaust."
+   */
+  minLen: number;
   /** HDR multiplier on the searing white core. */
   core: number;
   /** Tail falloff exponent; higher = shorter, harder tail. */
   tail: number;
-  /** Master intensity on the coloured sheath. */
+  /**
+   * PEAK linear radiance of the coloured sheath. `buildTints` normalises every
+   * tint so `max(r, g, b) === gain`, which makes this the single number that
+   * decides whether a bolt keeps its chroma or clips to white: below ~1.1 the
+   * strongest channel lands at ACES ~0.86 and the weaker ones stay well under
+   * it, so the line reads as GOLD or CYAN; above ~2 every channel saturates and
+   * every weapon on the field is the same white smear again. Round 2 measured
+   * the failure: 99.6% of our bright pixels had chroma < 0.10.
+   */
   gain: number;
-  /** 0 = pure team colour, 1 = pure ember. */
+  /** 0 = pure team colour, 1 = pure `mix` target. */
   warm: number;
+  /** Per-kind chroma target, linear RGB (see `warm`). */
+  mixR: number; mixG: number; mixB: number;
+  /** Chroma boost applied after the mix; 1 = untouched, >1 = more saturated. */
+  sat: number;
   /** Muzzle flash radius in metres at event scale 1. */
   flash: number;
   /** Muzzle sparks at quality 2, per shot. */
@@ -144,15 +208,94 @@ interface WeaponLook {
   impact: number;
 }
 
+/** Chroma targets. Distinct enough that a still frame parses the weapon mix. */
+const GOLD_R = 1.0, GOLD_G = 0.82, GOLD_B = 0.18;
+const VIOLET_R = 0.80, VIOLET_G = 0.20, VIOLET_B = 1.0;
+const ICE_R = 0.30, ICE_G = 0.88, ICE_B = 1.0;
+
+/**
+ * CRITIQUE ROUND 2 (weapons.ts, blocker), two measured notes drive this table.
+ *
+ * LENGTH. "I find exactly two tracers in a 92-ship engagement and both read as
+ * comets." Measured on verify/ref/hw244160_3.jpg the reference lances run
+ * 400-1400 px long on a 1920-wide frame at 4-6 px across. Round 2's `minLen`
+ * floors (0.024 rad half for pulse, 0.042 for massdriver) drew 62 px and 110 px
+ * FULL length at 1080p — an order of magnitude short. They are now 0.055 and
+ * 0.105 rad, i.e. ~145 px and ~275 px full length at 3 km, and the near-field
+ * `streak` seconds were raised to match so a close pass streaks too.
+ *
+ * COLOUR. "Pulse and massdriver are currently the same warm white ... split the
+ * palette by weapon kind so the frame parses by colour alone." The `warm` mix
+ * toward each kind's own chroma target is now the DOMINANT term (0.72-0.90) for
+ * every kind, so the KIND owns the hue and the team owns only a lean inside it:
+ *
+ *   pulse       cool white-cyan, the thinnest line on the field
+ *   massdriver  yellow-gold, the longest
+ *   flak        deep red-orange, a stub
+ *   plasma      violet / magenta, a fat slow blob with a short wake
+ *   ion         ice cyan, and enormous
+ *
+ * This is a deliberate trade against round 1's "a player massdriver is still
+ * recognisably blue next to an enemy one". Mixing a cyan team hue with a gold
+ * kind hue lands on neutral: measured through ACES, the old table gave player
+ * massdriver a chroma of 0.23 and enemy ion 0.18 — i.e. white, which is exactly
+ * the failure being reported. Kind-dominant mixes measure 0.84-0.96 for the same
+ * pairs. Team identity is carried by hull paint, engine plume and HUD, all of
+ * which are legible in the same frame.
+ */
 const LOOKS: Record<WeaponKind, WeaponLook> = {
-  none: { width: 0.4, streak: 0.02, core: 1.6, tail: 1.5, gain: 0.8, warm: 0.2, flash: 1.4, sparks: 3, impact: 0.6 },
-  pulse: { width: 0.60, streak: 0.030, core: 2.7, tail: 1.7, gain: 1.00, warm: 0.14, flash: 2.4, sparks: 6, impact: 1.0 },
-  massdriver: { width: 1.15, streak: 0.026, core: 3.2, tail: 1.25, gain: 1.30, warm: 0.34, flash: 5.0, sparks: 11, impact: 1.5 },
-  flak: { width: 1.70, streak: 0.013, core: 2.3, tail: 0.95, gain: 1.15, warm: 0.70, flash: 4.4, sparks: 8, impact: 1.2 },
-  ion: { width: 1.0, streak: 0.0, core: 4.0, tail: 1.0, gain: 1.6, warm: 0.0, flash: 7.0, sparks: 0, impact: 0.16 },
-  missile: { width: 0.5, streak: 0.010, core: 2.0, tail: 1.2, gain: 1.0, warm: 0.55, flash: 3.2, sparks: 4, impact: 1.8 },
-  torpedo: { width: 0.8, streak: 0.010, core: 2.2, tail: 1.1, gain: 1.1, warm: 0.62, flash: 5.5, sparks: 6, impact: 2.6 },
-  plasma: { width: 2.2, streak: 0.020, core: 2.4, tail: 1.0, gain: 1.5, warm: 0.42, flash: 8.0, sparks: 10, impact: 2.4 },
+  none: {
+    width: 0.40, widthAng: 1.0, streak: 0.070, minLen: 0.020,
+    core: 0.90, tail: 1.5, gain: 0.72, warm: 0.45,
+    mixR: EMBER_R, mixG: EMBER_G, mixB: EMBER_B, sat: 1.1,
+    flash: 1.4, sparks: 3, impact: 0.6,
+  },
+  /** Repeater: the thinnest line on the field, cool white-cyan, team-leaning. */
+  pulse: {
+    width: 0.34, widthAng: 0.90, streak: 0.160, minLen: 0.055,
+    core: 1.35, tail: 1.05, gain: 0.86, warm: 0.72,
+    mixR: ICE_R, mixG: ICE_G, mixB: ICE_B, sat: 1.55,
+    flash: 2.4, sparks: 6, impact: 1.0,
+  },
+  /** Slug: the LONGEST, thinnest, hottest thing on the field — a gold lance. */
+  massdriver: {
+    width: 0.60, widthAng: 1.05, streak: 0.260, minLen: 0.105,
+    core: 1.70, tail: 0.75, gain: 0.94, warm: 0.85,
+    mixR: GOLD_R, mixG: GOLD_G, mixB: GOLD_B, sat: 1.45,
+    flash: 5.0, sparks: 11, impact: 1.5,
+  },
+  /** Flak: a stubby, fat, warm airburst slug. Short on purpose. */
+  flak: {
+    width: 1.75, widthAng: 2.40, streak: 0.045, minLen: 0.016,
+    core: 1.10, tail: 1.30, gain: 0.98, warm: 0.88,
+    mixR: EMBER_R, mixG: EMBER_G, mixB: EMBER_B, sat: 1.35,
+    flash: 4.4, sparks: 8, impact: 1.2,
+  },
+  ion: {
+    width: 5.0, widthAng: 1.10, streak: 0.0, minLen: 0.0,
+    core: 3.0, tail: 1.0, gain: 0.82, warm: 0.90,
+    mixR: ICE_R, mixG: ICE_G, mixB: ICE_B, sat: 1.60,
+    flash: 7.0, sparks: 0, impact: 0.16,
+  },
+  missile: {
+    width: 0.40, widthAng: 0.90, streak: 0.090, minLen: 0.030,
+    core: 1.05, tail: 1.0, gain: 0.80, warm: 0.75,
+    mixR: EMBER_R, mixG: EMBER_G, mixB: EMBER_B, sat: 1.35,
+    flash: 3.2, sparks: 4, impact: 1.8,
+  },
+  torpedo: {
+    width: 0.62, widthAng: 1.0, streak: 0.100, minLen: 0.034,
+    core: 1.20, tail: 0.95, gain: 0.86, warm: 0.78,
+    mixR: EMBER_R, mixG: EMBER_G, mixB: EMBER_B, sat: 1.35,
+    flash: 5.5, sparks: 6, impact: 2.6,
+  },
+  /** Plasma: slow, fat, violet-shifted, with a short bright wake. */
+  plasma: {
+    width: 2.2, widthAng: 1.15, streak: 0.115, minLen: 0.046,
+    core: 1.25, tail: 0.9, gain: 0.92, warm: 0.82,
+    mixR: VIOLET_R, mixG: VIOLET_G, mixB: VIOLET_B, sat: 1.50,
+    flash: 8.0, sparks: 10, impact: 2.4,
+  },
 };
 
 /** Dense integer index for `WeaponKind`, used to key the precomputed colours. */
@@ -440,38 +583,61 @@ const PARS_F = /* glsl */ `
 // Tracers — pulse / massdriver / flak
 // ---------------------------------------------------------------------------
 
+/** Tracer quad half-width, in core half-widths. Sets how far the glow reaches. */
+const TRACER_GLOW = 2.6;
+
 const TRACER_V = /* glsl */ `
 ${PARS_V}
 ${GLSL_BILLBOARD}
 
-attribute vec4 aPos;  // xyz world position (head of the bolt)   w core radius, m
+attribute vec4 aPos;  // xyz world position (head of the bolt)   w core half-width, m
 attribute vec4 aVel;  // xyz world velocity, m/s                 w streak seconds
 attribute vec4 aCol;  // rgb sheath colour, linear HDR           a master intensity
-attribute vec4 aInf;  // x core boost  y tail exponent  z seed   w spare
+attribute vec4 aInf;  // x core boost  y tail exponent
+                      // z min angular half-WIDTH   w min angular half-LENGTH
 
-uniform float uMinAngle;
-
-varying vec2 vQ;      // x across, -1..1 in half-widths;  y along, 0 tail .. 1 head
+varying vec2 vQ;      // x across in core half-widths;  y along, 0 tail .. 1 head
 varying vec4 vCol;
-varying vec3 vInf;    // core boost, tail exponent, aspect (halfLen / halfWidth)
+varying vec3 vInf;    // core boost, tail exponent, aspect (halfLen / coreWidth)
+
+const float GLOW = ${TRACER_GLOW.toFixed(2)};
 
 void main() {
   vec4 mv = modelViewMatrix * vec4(aPos.xyz, 1.0);
   float depth = max(-mv.z, 1.0);
 
-  // Keep the bolt at least a couple of pixels wide however far away it is.
-  float w = max(aPos.w, depth * uMinAngle);
+  // Core half-width: never thinner than a couple of pixels, however far away.
+  float w = max(aPos.w, depth * aInf.z);
 
-  // The streak length is the distance the bolt covers in aVel.w seconds
-  // PROJECTED onto the screen plane, so a bolt fired at the camera correctly
-  // foreshortens into a dot instead of stretching off-screen.
+  // VELOCITY-STRETCH FROM ACTUAL VELOCITY. The streak spans the distance the
+  // bolt covers in aVel.w seconds, PROJECTED onto the screen plane, so a round
+  // fired at the camera correctly foreshortens into a dot instead of smearing
+  // off-screen, and a broadside round streaks its full length.
   vec3 vv = (modelViewMatrix * vec4(aVel.xyz, 0.0)).xyz;
-  float halfLen = max(w, length(vv.xy) * aVel.w * 0.5);
+  float vxy = length(vv.xy);
+  float vlen = max(length(vv), 1e-4);
+  float fore = vxy / vlen;          // 1 = broadside, 0 = coming straight at us
+
+  // ...plus a minimum ANGULAR length, so a tracer is still a LINE at 6 km. This
+  // is the fix for "zero readable tracers": previously the only floor was the
+  // width floor, which turned every distant bolt into a round blob. Faded by
+  // "fore" so a head-on round is never stretched along an arbitrary axis.
+  float halfLen = max(vxy * aVel.w * 0.5, depth * aInf.w * fore);
+  halfLen = max(halfLen, w);
+
+  // ASPECT LOCK (critique round 2: "constant-width rules ... that constancy is
+  // precisely what separates a shot from an exhaust"). The kind's designed
+  // aspect is exactly its angular width floor over its angular length floor, so
+  // reusing that ratio holds a massdriver at ~50:1 and a flak stub at ~4:1 at
+  // EVERY distance — near field, where the real velocity streak is in charge,
+  // as well as far field, where the angular floors are.
+  float aspectW = aInf.w > 1e-6 ? clamp(aInf.z / aInf.w, 0.02, 0.60) : 0.333;
+  w = min(w, halfLen * aspectW);
 
   // bias -1 pins the head at the projectile and lays the body out behind it.
-  mv.xy += sf_billboard(position.xy, w, halfLen, vv, -1.0);
+  mv.xy += sf_billboard(position.xy, w * GLOW, halfLen, vv, -1.0);
 
-  vQ = vec2(position.x * 2.0, position.y + 0.5);
+  vQ = vec2(position.x * 2.0 * GLOW, position.y + 0.5);
   vCol = aCol;
   vInf = vec3(aInf.x, aInf.y, halfLen / max(w, 1e-4));
 
@@ -488,28 +654,60 @@ varying vec2 vQ;
 varying vec4 vCol;
 varying vec3 vInf;
 
+const float GLOW = ${TRACER_GLOW.toFixed(2)};
+
 void main() {
   #include <logdepthbuf_fragment>
 
-  float k = vInf.z;                     // aspect: half-length in half-widths
+  float k = max(vInf.z, 1.0);           // aspect: half-length in core half-widths
 
-  // Capsule SDF in half-width units. The along coordinate runs 0 at the head to
-  // -2k at the tail; the two round caps sit one unit in from each end, so the
-  // bolt has a hemispherical nose rather than a chopped-off rectangle.
+  // Capsule SDF in core half-width units. The along coordinate runs 0 at the
+  // head to -2k at the tail. The NOSE keeps its round cap; the TAIL is a FLAT
+  // CUT — the segment runs all the way to -2k, so the body's cross-section is
+  // identical from the nose cap to the last texel and then simply stops.
+  //
+  // CRITIQUE ROUND 2 (blocker): "the sheath falls off continuously behind the
+  // nose, so the silhouette is a teardrop ... the reference tracers are
+  // constant-width rules with a hard tail cut."
   float px = vQ.x;
   float py = (vQ.y - 1.0) * 2.0 * k;
-  float cy = clamp(py, -max(2.0 * k - 1.0, 0.0), -min(1.0, k));
+  float cy = clamp(py, -2.0 * k, -min(1.0, k));
   float d = length(vec2(px, py - cy));
 
-  float core = exp(-d * d * 24.0);
-  float sheath = exp(-d * d * 3.1);
+  // Three lobes: a searing white filament down the axis, a tight SATURATED
+  // sheath around it, and a wide soft bloom that carries the colour outward.
+  // Separating them is what gives the bolt a hot core inside a coloured sheath
+  // instead of one soft blob that clips to white. The core lobe is deliberately
+  // NARROW (sigma ~0.14 core half-widths, so roughly one pixel of a six-pixel
+  // bolt): any wider and the white swallows the chroma and every weapon on the
+  // field goes back to being the same white-orange smear.
+  // The white filament is narrowed from sigma 0.14 to 0.11 core half-widths
+  // (~1 px of a 6 px bolt): round 2 measured 99.6% of bright weapon pixels at
+  // chroma < 0.10, i.e. the white lobe was eating the coloured one.
+  float core   = exp(-d * d * 42.0);
+  float sheath = exp(-d * d * 2.4);
+  float bloom  = exp(-d * d * 0.42);
 
-  // Tail: energy bleeds off behind the bolt.
+  // LONGITUDINAL profile. The ENTIRE brightness gradient lives here, never in
+  // the width: nose 1.0 falling to 0.25 at the tail, then a hard cut ~1.2 core
+  // half-widths long so the line ends rather than evaporating. 'tail' only bends
+  // how quickly the fall happens, it can no longer close the line to a point.
   float s = clamp(vQ.y, 0.0, 1.0);
-  float taper = pow(s, vInf.y);
+  float lon = 0.25 + 0.75 * pow(s, vInf.y * 0.55);
+  lon *= smoothstep(0.0, 0.6 / k, s);
+  // The nose is the hottest part of a tracer — a bright tip inside the sheath,
+  // a couple of core widths long, so the round reads as travelling FORWARD.
+  float tip = exp(-pow((1.0 - s) * k * 0.85, 2.0));
 
-  vec3 c = vCol.rgb * sheath + vec3(core * core) * vInf.x;
-  c *= taper * vCol.a;
+  // The head is hotter than the body but must not balloon into a comet: the
+  // reference tracers are near-constant-width lines with a bright nose, so the
+  // tip only lifts the CORE, and barely touches the sheath.
+  vec3 c = vec3(core * (0.55 + 0.65 * tip)) * vInf.x
+         + vCol.rgb * (sheath * 1.30 + bloom * 0.22 + tip * sheath * 0.30);
+  c *= lon * vCol.a;
+
+  // Kill the glow before it can reach the quad edge and show a seam.
+  c *= 1.0 - smoothstep(GLOW * 0.74, GLOW, d);
 
   float lum = max(c.r, max(c.g, c.b));
   if (lum < 0.002) discard;
@@ -541,7 +739,7 @@ varying vec3 vInf;
 void main() {
   vec4 mv = modelViewMatrix * vec4(aPos.xyz, 1.0);
   float depth = max(-mv.z, 1.0);
-  float r = max(aPos.w, depth * uMinAngle * 3.0);
+  float r = max(aPos.w, depth * uMinAngle * 2.1);
   mv.xy += sf_billboard(position.xy, r, r, vec3(0.0, 1.0, 0.0), 0.0);
 
   vP = position.xy * 2.0;
@@ -593,7 +791,7 @@ void main() {
   // gaussian swallows it and the bolt reads as a smooth ball. The body gain is
   // also kept under saturation, or the warped silhouette clips to flat white.
   float body = exp(-pow(rw / 0.44, 3.6));
-  float halo = exp(-r * r * 5.0) * 0.22;
+  float halo = exp(-r * r * 6.5) * 0.15;
 
   // Filaments licking off the containment edge.
   float edge = exp(-pow((rw - 0.44) / 0.12, 2.0)) * (0.25 + 0.90 * n) * 1.7;
@@ -615,6 +813,9 @@ void main() {
 // Beams — the money shot
 // ---------------------------------------------------------------------------
 
+/** Beam quad half-width, in core half-widths. The glow lobe must fit inside. */
+const BEAM_GLOW = 5.4;
+
 const BEAM_V = /* glsl */ `
 ${PARS_V}
 
@@ -622,11 +823,13 @@ attribute vec4 aA;    // xyz muzzle (world)   w core half-width, m
 attribute vec4 aB;    // xyz impact (world)   w master intensity 0..1
 attribute vec4 aCol;  // rgb beam colour      a seed 0..1
 
-uniform float uMinAngle;
+uniform float uMinAngleBeam;
 
-varying vec2 vQ;      // x across -1..1, y along 0..1
+varying vec2 vQ;      // x across in core half-widths, y along 0..1
 varying vec4 vCol;
 varying vec2 vInf;    // intensity, beam length (metres)
+
+const float GLOW = ${BEAM_GLOW.toFixed(2)};
 
 void main() {
   float t = position.y;
@@ -645,13 +848,15 @@ void main() {
   side = sl > 1e-4 ? side / sl : normalize(cross(dirV, vec3(0.0, 1.0, 0.0)) + vec3(1e-4));
 
   float depth = max(-mv.z, 1.0);
-  // The glow lobe reaches ~3x the core radius, so the quad is widened to hold it.
-  // Any wider and the beam stops being a lance and becomes a comet.
-  float w = max(aA.w, depth * uMinAngle * 2.0) * 3.2;
+  // Core half-width, floored in ANGLE. CRITIQUE ROUND 2: "make beams genuinely
+  // enormous and dominant when they fire". At 0.0085 rad this is ~11 px
+  // half-core at 1080p, so the lit bar is ~29 px across and the glow lobe
+  // reaches 5.4x that — a lance you cannot miss at any range.
+  float w = max(aA.w, depth * uMinAngleBeam);
 
-  mv.xyz += side * (position.x * 2.0 * w);
+  mv.xyz += side * (position.x * 2.0 * w * GLOW);
 
-  vQ = vec2(position.x * 2.0, t);
+  vQ = vec2(position.x * 2.0 * GLOW, t);
   vCol = aCol;
   vInf = vec2(aB.w, length(aB.xyz - aA.xyz));
 
@@ -672,42 +877,64 @@ varying vec2 vQ;
 varying vec4 vCol;
 varying vec2 vInf;
 
+const float GLOW = ${BEAM_GLOW.toFixed(2)};
+
 void main() {
   #include <logdepthbuf_fragment>
 
-  float x = vQ.x;            // -1..1 across the (5x core) quad
+  float x = vQ.x;            // across, in core half-widths
   float t = vQ.y;            // 0 muzzle .. 1 impact
   float seed = vCol.a;
   float len = max(vInf.y, 1.0);
 
   // -- heat ripple: the lance shimmers laterally, two beats at different
   //    spatial frequencies tied to real length so a 4 km lance is not a 40 m one
-  //    stretched. Amplitudes are in quad-widths, i.e. fractions of the core.
+  //    stretched. Amplitudes are in core half-widths.
   float sMetres = t * len;
-  float rip = sin(sMetres * 0.055 - uTime * 26.0 + seed * 39.0) * 0.085
-            + sin(sMetres * 0.017 + uTime * 11.0 + seed * 17.0) * 0.055;
+  float rip = sin(sMetres * 0.055 - uTime * 26.0 + seed * 39.0) * 0.30
+            + sin(sMetres * 0.017 + uTime * 11.0 + seed * 17.0) * 0.19;
   float xr = x + rip * uDetail;
 
-  // -- intensity flicker: broadband noise along the beam, never fully dark
-  float flick = mix(1.0, 0.80 + 0.28 * sf_noise(vec3(t * 9.0, uTime * 15.0, seed * 23.0)), uDetail);
+  // -- noise-modulated flicker: broadband along the beam, never fully dark.
+  //    Two octaves at different rates so it boils rather than strobes.
+  float flick = mix(1.0,
+    0.70 + 0.34 * sf_noise(vec3(t * 9.0, uTime * 15.0, seed * 23.0))
+         + 0.16 * sf_noise(vec3(t * 31.0, uTime * 41.0, seed * 7.0)),
+    uDetail);
+
+  // -- the sheath itself breathes in WIDTH, not just brightness, so the lance
+  //    has a ragged, unstable edge instead of a printed constant-width bar.
+  float wob = 1.0 + 0.32 * (sf_noise(vec3(t * 5.0, uTime * 6.0, seed * 51.0)) - 0.5) * uDetail;
 
   // -- surges racing down the beam toward the target
   float ph = fract(t * 1.6 - uTime * 1.15 + seed);
-  float surge = exp(-pow((ph - 0.5) * 5.0, 2.0)) * 0.55;
+  float surge = exp(-pow((ph - 0.5) * 5.0, 2.0)) * 0.6;
 
-  // -- radial profile: searing white core, then a tight coloured sheath, then a
-  //    soft outer bloom. Sigmas in quad half-widths: 0.078 / 0.25 / 0.5, i.e.
-  //    0.25 / 0.8 / 1.6 core radii.
-  float core = exp(-xr * xr * 164.0);
-  float inner = exp(-xr * xr * 16.0);
-  float glow = exp(-xr * xr * 4.0);
+  // -- radial profile: a SEARING white filament, a tight saturated sheath, a
+  //    wide coloured glow, and — new in round 2 — an ATMOSPHERIC lobe that
+  //    reaches the full 5.4 core half-widths of the quad. The reference beam in
+  //    verify/ref/hw244160_2.jpg is a ~60 px white bar sitting inside a ~400 px
+  //    wash of its own colour; without the outer lobe an ion lance is a decal.
+  float core  = exp(-xr * xr * 16.0);
+  float inner = exp(-xr * xr * 1.7 / (wob * wob));
+  float glow  = exp(-xr * xr * 0.26);
+  float wash  = exp(-xr * xr * 0.045);
 
   // -- taper: the strike end stays hot, the muzzle end blends into the flare
   float ends = smoothstep(0.0, 0.03, t) * (0.72 + 0.28 * smoothstep(0.0, 0.4, t));
 
-  vec3 c = vec3(core) * (2.2 + surge * 2.6)
-         + vCol.rgb * (inner * 0.95 + glow * 0.26 + surge * inner * 0.6);
+  // The white filament is deliberately WEAK relative to the coloured sheath:
+  // an ion lance must read as a COLOURED lance with a white thread down it,
+  // not as a white bar with a faint tint (critique round 1, beams). The gains
+  // are raised over round 2 because the frame's exposure is coming down at the
+  // same time: an additive effect is a CONTRAST budget, so the beam has to hold
+  // 3-4x the sky it is drawn on (measured reference ratio, hw244160_3: 3.92x).
+  vec3 c = vec3(core * core) * (3.4 + surge * 3.0)
+         + vCol.rgb * (inner * 2.60 + glow * 0.90 + wash * 0.30 + surge * inner * 1.3);
   c *= vInf.x * flick * ends;
+
+  // Kill the glow before the quad edge so no seam is ever visible.
+  c *= 1.0 - smoothstep(GLOW * 0.80, GLOW, abs(xr));
 
   float lum = max(c.r, max(c.g, c.b));
   if (lum < 0.002) discard;
@@ -984,10 +1211,13 @@ void main() {
   // The ring front sweeps the shell in one lifetime. It must stay NARROW: a wide
   // band lights the whole shell at once and the bubble reads as a solid ball.
   float front = vU * 3.3;
-  float wide = 0.09 + 0.15 * vU;
+  float wide = 0.11 + 0.17 * vU;
   float band = exp(-pow((ang - front) / wide, 2.0));
   // A second, faster ghost ring gives the front a hard leading edge.
-  float lead = exp(-pow((ang - front * 1.18) / (wide * 0.40), 2.0)) * 0.8;
+  float lead = exp(-pow((ang - front * 1.18) / (wide * 0.40), 2.0)) * 1.35;
+  // A bright cap right on the strike point anchors the ripple to the impact —
+  // without it the hex front reads as an unrelated hoop drifting off the hull.
+  float cap = exp(-pow(ang / 0.26, 2.0)) * exp(-vU * 4.5) * 1.6;
 
   float cells = 1.0;
   float edge = 0.0;
@@ -1004,9 +1234,12 @@ void main() {
 
     vec4 hc = sf_hexCell(q);
     float hd = sf_hexDist(hc.xy);
-    // Bright cell borders over a dim cell fill — the lattice must read as
+    // Bright cell borders over a LIT cell fill — the lattice must read as
     // structure, not as dither, so the cells stay large and the edges hard.
-    edge = smoothstep(0.40, 0.49, hd);
+    // Fill raised from 0.10: at battle range a frigate bubble is ~20 px across
+    // and a hairline-only lattice simply did not survive (critique round 1:
+    // "shield hits need the hex ripple to actually be visible").
+    edge = smoothstep(0.36, 0.47, hd);
     // Per-cell ignition delay so the lattice lights up raggedly, not as a disc.
     float rnd = fract(sin(dot(hc.zw, vec2(12.9898, 78.233))) * 43758.5453);
     cells = 0.35 + 0.65 * rnd;
@@ -1014,9 +1247,15 @@ void main() {
 
   float fres = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 2.6);
 
-  float i = (band + lead) * cells * (0.10 + 1.00 * edge)
-          + band * fres * 0.50
-          + fres * 0.09 * exp(-vU * 7.0);   // the whole bubble ghosts on impact
+  float i = (band + lead + cap) * cells * (0.34 + 1.15 * edge)
+          + band * fres * 0.85
+          + cap * 0.5
+          + fres * 0.16 * exp(-vU * 7.0);   // the whole bubble ghosts on impact
+  // Round 2 brief: "shield hex ripple must be visible". At fleet range a frigate
+  // bubble is ~20 px across, so the lattice only survives if the ring front is
+  // genuinely bright — this is a CONTRAST budget against the sky, not a
+  // brightness one, and 1.55 put the front inside the haze.
+  i *= 2.10;
 
   // Fades fast — a shield flash must not linger or every capital looks bubbled.
   i *= pow(max(0.0, 1.0 - vU), 2.0);
@@ -1067,6 +1306,7 @@ export class WeaponFx implements RenderSystem {
   private readonly uTime: THREE.IUniform<number> = { value: 0 };
   private readonly uDetail: THREE.IUniform<number> = { value: 1 };
   private readonly uMinAngle: THREE.IUniform<number> = { value: MIN_ANGLE };
+  private readonly uMinAngleBeam: THREE.IUniform<number> = { value: MIN_ANGLE_BEAM };
 
   // -- materials -------------------------------------------------------------
   private readonly matTracer: THREE.ShaderMaterial;
@@ -1169,7 +1409,7 @@ export class WeaponFx implements RenderSystem {
 
     this.matBeam = new THREE.ShaderMaterial({
       ...additive,
-      uniforms: { uMinAngle: this.uMinAngle, uTime: this.uTime, uDetail: this.uDetail },
+      uniforms: { uMinAngleBeam: this.uMinAngleBeam, uTime: this.uTime, uDetail: this.uDetail },
       vertexShader: BEAM_V,
       fragmentShader: BEAM_F,
     });
@@ -1243,10 +1483,15 @@ export class WeaponFx implements RenderSystem {
   // -------------------------------------------------------------------------
 
   /**
-   * Bake `team x kind -> linear RGB`. Each weapon kind pulls the team's tracer
-   * colour a fixed amount toward ember orange, then scales by the look's gain so
-   * a massdriver slug is fatter AND hotter than a repeater bolt without the
-   * fragment shader knowing anything about weapons.
+   * Bake `team x kind -> linear RGB`.
+   *
+   * Each weapon kind pulls the team's tracer colour toward its OWN chroma
+   * target (gold for slugs, ember for flak, violet for plasma, ice for ion),
+   * then the result is re-saturated about its own luminance and scaled by the
+   * look's gain. That gives real colour separation by weapon type — critique
+   * round 1, "no colour separation by weapon type" — while keeping the team hue
+   * as the dominant signal, so a player massdriver is still recognisably blue
+   * next to an enemy one.
    */
   private buildTints(): void {
     for (let t = 0; t < TEAM_COUNT; t++) {
@@ -1257,9 +1502,28 @@ export class WeaponFx implements RenderSystem {
         const k = KIND_INDEX[key];
         const o = (t * KIND_COUNT + k) * 3;
         const m = look.warm;
-        this.tint[o] = (w.r * (1 - m) + EMBER_R * m) * look.gain;
-        this.tint[o + 1] = (w.g * (1 - m) + EMBER_G * m) * look.gain;
-        this.tint[o + 2] = (w.b * (1 - m) + EMBER_B * m) * look.gain;
+        let r = w.r * (1 - m) + look.mixR * m;
+        let g = w.g * (1 - m) + look.mixG * m;
+        let b = w.b * (1 - m) + look.mixB * m;
+        // Re-saturate about luminance: additive HDR fire that is not saturated
+        // at source clips to white the moment two bolts overlap.
+        const lum = r * 0.2126 + g * 0.7152 + b * 0.0722;
+        const s = look.sat;
+        r = Math.max(0, lum + (r - lum) * s);
+        g = Math.max(0, lum + (g - lum) * s);
+        b = Math.max(0, lum + (b - lum) * s);
+        // PEAK NORMALISATION. Round 2 measured that 99.6% of our bright weapon
+        // pixels carried chroma below 0.10 — everything clipped to white. The
+        // cause was that `gain` multiplied an already-supersaturated colour, so
+        // the absolute radiance of a bolt depended on its hue and every kind
+        // ended up over the ACES knee. Scaling so the strongest channel lands
+        // exactly on `gain` makes the peak radiance explicit and hue-independent:
+        // one number per weapon decides clip vs chroma.
+        const mx = Math.max(r, g, b, 1e-4);
+        const norm = look.gain / mx;
+        this.tint[o] = r * norm;
+        this.tint[o + 1] = g * norm;
+        this.tint[o + 2] = b * norm;
       }
       const s = pal.shield;
       this.shieldTint[t * 3] = s.r;
@@ -1333,10 +1597,23 @@ export class WeaponFx implements RenderSystem {
       return;
     }
 
+    // Two populations, deliberately different sprites: a hot gas puff (fire
+    // sheet) plus a cone of STREAKS thrown down the barrel. One preset alone is
+    // what made every muzzle event the same round gaussian.
     const sparks = Math.round(look.sparks * this.qSpark);
     if (sparks > 0) {
       P.vx = dx; P.vy = dy; P.vz = dz;
       this.particles.burst(e.x, e.y, e.z, sparks, 'muzzle', scale * 0.9, cr, cg, cb);
+      // Second population costs particles, so it scales with the preset.
+      const streaks = this.quality.preset >= 1 ? Math.round(sparks * 0.7) : 0;
+      if (streaks > 0) {
+        P.vx = dx; P.vy = dy; P.vz = dz;
+        this.particles.burst(
+          e.x + dx * scale * 0.4, e.y + dy * scale * 0.4, e.z + dz * scale * 0.4,
+          streaks, 'hullSpark', scale * 0.7,
+          cr * 0.5 + 1.6, cg * 0.5 + 0.95, cb * 0.5 + 0.35,
+        );
+      }
     }
 
     if (isOrd && this.qSmoke > 0) {
@@ -1381,6 +1658,17 @@ export class WeaponFx implements RenderSystem {
         2.6 + cr, 2.1 + cg, 1.7 + cb, 1,
         0.085 + scale * 0.004, FLARE_CORE,
       );
+      // A second flare STRETCHED ALONG THE SURFACE NORMAL. The spark cone below
+      // is thrown along the same axis, and without a lit spike at its root the
+      // cone reads as an unrelated scatter of dots rather than as spall coming
+      // OUT of the plate (round 2 brief: "hull hits need a directional spark
+      // cone along the surface normal").
+      this.flash(
+        e.x + nx * scale * 0.5, e.y + ny * scale * 0.5, e.z + nz * scale * 0.5,
+        scale * 1.7, nx, ny, nz, 1.25,
+        2.2 + cr * 0.6, 1.3 + cg * 0.6, 0.55 + cb * 0.6, 0.95,
+        0.13 + scale * 0.006, FLARE_STAR,
+      );
       // Splash weapons throw a shock hoop.
       if (look.impact >= 1.8) {
         this.flash(
@@ -1391,16 +1679,23 @@ export class WeaponFx implements RenderSystem {
       }
     }
 
-    // -- spark cone along the surface normal --------------------------------
-    // `shieldSpray` is the only wide-cone spark preset; retinted to hot metal it
-    // is exactly the radial hull spray we want, thrown back off the plate.
-    const cone = Math.round(11 * mult);
+    // -- directional spark cone along the surface normal ---------------------
+    // Critique round 1: "hull hits need a directional spark cone along the
+    // surface normal". `hullSpark` is a tight cone of NEEDLES with a real
+    // colour-temperature spread; `spall` throws hard-edged lit chips out of the
+    // same crater so the event is not one sprite repeated; and a thin
+    // omnidirectional `spark` scatter stops the cone looking stamped.
+    const cone = Math.round(13 * mult);
     if (cone > 0) {
       P.vx = nx; P.vy = ny; P.vz = nz;
-      this.particles.burst(e.x, e.y, e.z, cone, 'shieldSpray', scale * 1.1, 2.6, 1.25, 0.42);
+      this.particles.burst(e.x, e.y, e.z, cone, 'hullSpark', scale * 1.15);
     }
-    // A little omnidirectional scatter so the cone does not look stamped.
-    const scatter = Math.round(6 * mult);
+    const chips = this.quality.preset >= 1 ? Math.round(5 * mult) : 0;
+    if (chips > 0) {
+      P.vx = nx; P.vy = ny; P.vz = nz;
+      this.particles.burst(e.x, e.y, e.z, chips, 'spall', scale * 1.3);
+    }
+    const scatter = Math.round(5 * mult);
     if (scatter > 0) {
       this.particles.burst(e.x, e.y, e.z, scatter, 'spark', scale);
     }
@@ -1624,9 +1919,15 @@ export class WeaponFx implements RenderSystem {
         f1[s] = cr; f1[s + 1] = cg; f1[s + 2] = cb; f1[s + 3] = 1;
         f2[s] = look.core; f2[s + 1] = p.seed; f2[s + 2] = 0; f2[s + 3] = 0;
 
-        // A short velocity-aligned tracer behind the blob reads as the wake.
+        // A velocity-aligned wake behind the blob. Plasma is slow, so without a
+        // real streak it reads as a static ball; the wake is what says it is
+        // travelling and in which direction. Round 2 called our fire "scattered
+        // identical bright lozenges" — a fat head with a stub behind it is that
+        // lozenge, so the wake is now long and thin (aspect ~8:1) and its
+        // brightness runs down the LINE, matching every other tracer in frame.
         this.drawTracer(px, py, pz, p.vel.x, p.vel.y, p.vel.z,
-          rad * 0.16, look.streak, cr * 0.7, cg * 0.7, cb * 0.7, 0.8, look.core * 0.3, 1.6);
+          rad * 0.14, look.streak, cr * 0.80, cg * 0.80, cb * 0.80, 0.9,
+          look.core * 0.35, 1.1, MIN_ANGLE * look.widthAng, look.minLen);
 
         // Ionised motes shed from the containment field.
         if (this.quality.preset >= 2 && this.rng.next() < dt * 26) {
@@ -1637,17 +1938,26 @@ export class WeaponFx implements RenderSystem {
 
       // pulse / massdriver / flak / anything else: a stretched tracer.
       this.drawTracer(px, py, pz, p.vel.x, p.vel.y, p.vel.z,
-        look.width, look.streak, cr, cg, cb, 1, look.core, look.tail);
+        look.width, look.streak, cr, cg, cb, 1, look.core, look.tail,
+        MIN_ANGLE * look.widthAng, look.minLen);
     }
   }
 
-  /** Write one tracer instance. */
+  /**
+   * Write one tracer instance.
+   *
+   * `widthAng` / `minLen` are the ANGULAR floors (radians) that keep the bolt
+   * readable at range: `widthAng` stops it going sub-pixel across, `minLen`
+   * stops it collapsing from a line into a dot. They are independent — that
+   * independence is the whole fix for the "identical soft capsules" blocker.
+   */
   private drawTracer(
     x: number, y: number, z: number,
     vx: number, vy: number, vz: number,
     width: number, streak: number,
     r: number, g: number, b: number, gain: number,
     core: number, tail: number,
+    widthAng: number, minLen: number,
   ): void {
     const o = this.tracers.claim();
     if (o < 0) return;
@@ -1656,7 +1966,7 @@ export class WeaponFx implements RenderSystem {
     f0[o] = x; f0[o + 1] = y; f0[o + 2] = z; f0[o + 3] = width;
     f1[o] = vx; f1[o + 1] = vy; f1[o + 2] = vz; f1[o + 3] = streak;
     f2[o] = r; f2[o + 1] = g; f2[o + 2] = b; f2[o + 3] = gain;
-    f3[o] = core; f3[o + 1] = tail; f3[o + 2] = 0; f3[o + 3] = 0;
+    f3[o] = core; f3[o + 1] = tail; f3[o + 2] = widthAng; f3[o + 3] = minLen;
   }
 
   /**
@@ -1702,6 +2012,18 @@ export class WeaponFx implements RenderSystem {
       tailX - fx * flare * 0.6, tailY - fy * flare * 0.6, tailZ - fz * flare * 0.6,
       flare, fx, fy, fz, 1.2,
       cr * 1.2 + 0.72, cg * 1.2 + 0.44, cb * 1.2 + 0.20, 1, FLARE_SOFT,
+    );
+
+    // -- motor streak ---------------------------------------------------------
+    // At battle range the dart body is a few pixels and the round motor flare
+    // alone reads as a static dot. A velocity-stretched streak behind it is what
+    // makes ordnance read as INBOUND rather than parked.
+    const dl = LOOKS[kind];
+    this.drawTracer(
+      tailX, tailY, tailZ, vx, vy, vz,
+      Math.max(len * 0.10, dl.width), dl.streak,
+      cr * 0.9 + 0.30, cg * 0.9 + 0.14, cb * 0.9 + 0.05, 0.9,
+      dl.core * 0.55, 1.35, MIN_ANGLE * dl.widthAng, dl.minLen,
     );
 
     // -- smoke trail --------------------------------------------------------
@@ -1811,7 +2133,11 @@ export class WeaponFx implements RenderSystem {
 
       const o = (b.team * KIND_COUNT + KIND_INDEX.ion) * 3;
       const cr = this.tint[o], cg = this.tint[o + 1], cb = this.tint[o + 2];
-      const w = b.width > 1e-3 ? b.width : LOOKS.ion.width;
+      // The sim quotes a structural half-width off the hardpoint size (1.2-3 m);
+      // that is the size of the EMITTER, not of the discharge. A hero ion lance
+      // wants to be a fifth of its own frigate across, so the visual floor is
+      // LOOKS.ion.width and the sim value is scaled up to match.
+      const w = Math.max(b.width * 2.6, LOOKS.ion.width);
 
       const s = this.beams.claim();
       if (s >= 0) {
@@ -1826,14 +2152,27 @@ export class WeaponFx implements RenderSystem {
       const dl = Math.hypot(dx, dy, dz) || 1;
       dx /= dl; dy /= dl; dz /= dl;
 
-      const flick = 0.86 + 0.14 * Math.sin(ctx.time * 27 + b.seed * 31);
+      // A lance of light has to be ANCHORED at both ends or it reads as a
+      // painted line. Muzzle: a hot bloom plus a barrel-aligned star. Strike: a
+      // bigger star plus an expanding hoop of splash. Critique round 1, "bright
+      // flares at both ends".
+      const flick = 0.82 + 0.18 * Math.sin(ctx.time * 27 + b.seed * 31);
+      const jit = 0.9 + 0.2 * Math.sin(ctx.time * 61 + b.seed * 17);
       this.liveFlare(
-        b.from.x, b.from.y, b.from.z, w * 3.4 * flick, dx, dy, dz, 0.25,
-        cr * 1.6 + 0.7, cg * 1.6 + 0.8, cb * 1.6 + 0.9, inten, FLARE_CORE,
+        b.from.x, b.from.y, b.from.z, w * 4.6 * flick, dx, dy, dz, 0.25,
+        cr * 1.8 + 1.0, cg * 1.8 + 1.1, cb * 1.8 + 1.2, inten, FLARE_CORE,
       );
       this.liveFlare(
-        b.to.x, b.to.y, b.to.z, w * 5.5 * flick, dx, dy, dz, 0,
-        cr * 2.0 + 1.2, cg * 2.0 + 1.2, cb * 2.0 + 1.2, inten, FLARE_STAR,
+        b.from.x, b.from.y, b.from.z, w * 7.0 * jit, dx, dy, dz, 0.9,
+        cr * 1.2 + 0.5, cg * 1.2 + 0.6, cb * 1.2 + 0.7, inten * 0.8, FLARE_STAR,
+      );
+      this.liveFlare(
+        b.to.x, b.to.y, b.to.z, w * 7.5 * flick, dx, dy, dz, 0,
+        cr * 2.2 + 1.6, cg * 2.2 + 1.6, cb * 2.2 + 1.6, inten, FLARE_STAR,
+      );
+      this.liveFlare(
+        b.to.x, b.to.y, b.to.z, w * 4.2 * jit, dx, dy, dz, 0,
+        cr * 2.6 + 0.9, cg * 2.6 + 1.0, cb * 2.6 + 1.1, inten, FLARE_CORE,
       );
 
       // -- continuous spatter at the strike point ---------------------------

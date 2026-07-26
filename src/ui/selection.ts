@@ -59,6 +59,11 @@ const RIBBON_SEGMENTS = 8;
 
 /** Seconds an order ping takes to expand and fade out. */
 const PING_LIFE = 0.9;
+/**
+ * Minimum seconds between two order pings from the SAME hull. Slightly longer
+ * than one ping's life so a hull can never have two of its own rings alive.
+ */
+const PING_COOLDOWN = 1.0;
 /** Seconds the bracket highlight pulse lasts after the selection changes. */
 const FLASH_LIFE = 0.34;
 
@@ -274,6 +279,14 @@ export class SelectionVisuals implements RenderSystem {
   private lastDestY: Float32Array;
   private lastDestZ: Float32Array;
   private lastDestKind: Uint8Array;
+  /**
+   * Seconds until this ship may fire another order ping.
+   *
+   * Belt and braces on top of the order-kind test below: whatever else changes,
+   * one hull can contribute at most one ping per PING_COOLDOWN, so no future
+   * order type can ever reintroduce the ring storm.
+   */
+  private pingCool: Float32Array;
 
   // -- ping pool -----------------------------------------------------------
   private pingX = new Float32Array(MAX_PINGS);
@@ -307,6 +320,7 @@ export class SelectionVisuals implements RenderSystem {
     this.lastDestY = new Float32Array(maxShips);
     this.lastDestZ = new Float32Array(maxShips);
     this.lastDestKind = new Uint8Array(maxShips);
+    this.pingCool = new Float32Array(maxShips);
 
     for (let t = 0; t < TEAM_COUNT; t++) {
       const c = PALETTES[t as Team].ui;
@@ -786,8 +800,20 @@ export class SelectionVisuals implements RenderSystem {
       }
 
       // --- new-order detection -> expanding ping ---------------------------
+      //
+      // The ping is a one-shot confirmation that an order LANDED, so it may only
+      // fire on a genuinely new order. Comparing this frame's destination with
+      // last frame's is not enough on its own: an `attack` or `guard` order's
+      // "destination" is a live enemy hull, which moves every single frame, so
+      // the naive test reported "changed" 60 times a second and buried the
+      // screen in expanding rings for as long as anything was selected.
+      //
+      // Two guards. Only STATIC-destination orders may ping — a point the player
+      // actually clicked — and any one hull may ping at most once per cooldown.
       const id = s.id;
       if (id < this.lastDestKind.length) {
+        if (this.pingCool[id] > 0) this.pingCool[id] -= dt;
+        const staticDest = kind === 1 || kind === 3; // move / attackMove / formUp
         const changed = this.lastDestKind[id] !== kind
           || Math.abs(this.lastDestX[id] - dx) > 1
           || Math.abs(this.lastDestY[id] - dy) > 1
@@ -797,7 +823,10 @@ export class SelectionVisuals implements RenderSystem {
           this.lastDestX[id] = dx;
           this.lastDestY[id] = dy;
           this.lastDestZ[id] = dz;
-          if (hasDest && o.manual) this.spawnPing(dx, dy, dz, camDist * 0.055, cr, cg, cb);
+          if (hasDest && o.manual && staticDest && this.pingCool[id] <= 0) {
+            this.pingCool[id] = PING_COOLDOWN;
+            this.spawnPing(dx, dy, dz, camDist * 0.055, cr, cg, cb);
+          }
         }
       }
 

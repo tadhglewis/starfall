@@ -21,7 +21,7 @@ import { stepMovement } from './sim/movement';
 import { updateSquads } from './sim/formations';
 import { stepCombat } from './sim/combat';
 import { stepOrders } from './sim/orders';
-import { stepEconomy } from './sim/economy';
+import { cancelBuild, enqueueBuild, startResearch, stepEconomy } from './sim/economy';
 import { EnemyAI } from './sim/ai';
 
 import { Stage } from './render/renderer';
@@ -30,6 +30,7 @@ import { createHullMaterial, updateHullMaterial } from './render/hullMaterial';
 import { ShipLibrary } from './ships/library';
 import { FleetRenderer } from './render/fleet';
 import { TacticalCamera } from './render/cameraRig';
+import { ShipPicker } from './render/picking';
 
 import { Backdrop } from './world/backdrop';
 import { Planet } from './world/planet';
@@ -44,6 +45,7 @@ import { Controls } from './input/controls';
 import { Hud } from './ui/hud';
 import { BuildPanel } from './ui/build';
 import { TacticalOverlay } from './ui/tactical';
+import { BandOverlay } from './ui/bandOverlay';
 import { SelectionVisuals } from './ui/selection';
 import { Audio } from './core/audio';
 
@@ -138,6 +140,8 @@ class Game {
   hud!: Hud;
   build!: BuildPanel;
   tactical!: TacticalOverlay;
+  bandOverlay!: BandOverlay;
+  picker!: ShipPicker;
   audio!: Audio;
   ai!: EnemyAI;
 
@@ -218,19 +222,41 @@ class Game {
     this.cam.moveTo(starts.playerStart.x, starts.playerStart.y, starts.playerStart.z, true);
     this.cam.distance = 2600;
 
+    // Picking goes through the geometry-accurate picker, NOT the fleet
+    // renderer's bounding-sphere test: a Mothership's bounding sphere has a
+    // 1060 m radius, so sphere picking selected it from a kilometre away.
+    this.picker = new ShipPicker(this.library);
+
     this.controls = new Controls(canvas, this.cam, this.world, {
-      raycastShip: (ox, oy, oz, dx, dy, dz) => this.fleet.raycast(ox, oy, oz, dx, dy, dz, this.world),
+      raycastShip: (ox, oy, oz, dx, dy, dz) => this.picker.raycast(ox, oy, oz, dx, dy, dz, this.world),
       raycastRock: (ox, oy, oz, dx, dy, dz) => this.rocks.raycast(ox, oy, oz, dx, dy, dz, this.world),
     });
 
     this.hud = new Hud(uiRoot, this.world, { onCommand: (c, a) => this.onCommand(c, a) });
+    // The build panel is pure presentation — it reports intent and the
+    // integrator drives the economy. Without these three callbacks wired the
+    // panel rendered correctly and did nothing at all when clicked.
     this.build = new BuildPanel(uiRoot, this.world, {
       team: Team.Player,
-      onBuild: () => {},
-      onResearch: () => {},
-      onCancel: () => {},
+      onBuild: (cls) => this.queueBuild(cls),
+      onResearch: (id) => {
+        if (!startResearch(this.world, Team.Player, id)) {
+          bus.emit('notice', { text: 'Cannot start research', kind: 'warn' });
+        }
+      },
+      onCancel: (index) => {
+        const producer = this.selectedProducer();
+        if (producer >= 0) cancelBuild(this.world, producer, index);
+      },
     });
+    this.bandOverlay = new BandOverlay(uiRoot);
     this.tactical = new TacticalOverlay(uiRoot, this.world, this.stage.camera);
+    // Clicking or scrubbing the corner minimap jumps the camera. The overlay
+    // reports the world point; moving the camera is the integrator's job.
+    this.tactical.onMinimapJump = (x, _y, z) => {
+      this.controls.stopFollow();
+      this.cam.moveTo(x, this.cam.focus.y, z);
+    };
 
     this.ai = new EnemyAI(this.world, Team.Enemy, 1);
 
@@ -316,6 +342,31 @@ class Game {
     if (cmd === 'tactical') this.tactical.toggle();
   }
 
+  /**
+   * Which hull the build panel is currently driving.
+   *
+   * The selected producer if the player has one selected, otherwise the
+   * mothership — so the panel is never dead just because nothing is selected.
+   */
+  private selectedProducer(): number {
+    const w = this.world;
+    for (const id of w.selection) {
+      if (w.producers.has(id)) return id;
+    }
+    return w.motherships[Team.Player];
+  }
+
+  private queueBuild(cls: ShipClass): void {
+    const producer = this.selectedProducer();
+    if (producer < 0) {
+      bus.emit('notice', { text: 'No production facility', kind: 'warn' });
+      return;
+    }
+    if (!enqueueBuild(this.world, producer, cls)) {
+      bus.emit('notice', { text: 'Cannot build — resources, supply or tech', kind: 'warn' });
+    }
+  }
+
   private resize(): void {
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -347,6 +398,14 @@ class Game {
     this.controls.update(dtRaw);
     this.cam.update(dtRaw, this.world);
 
+    // Feed the input layer's transient state to its two consumers: the DOM band
+    // rectangle, and the in-world move-disc gizmo. Both were being tracked by
+    // Controls and read by nobody.
+    this.bandOverlay.update(this.controls);
+    const gizmo = this.controls.moveGizmo;
+    if (gizmo) this.selectionVis.setMoveGizmo(gizmo.x, gizmo.y, gizmo.z, gizmo.baseY);
+    else this.selectionVis.setMoveGizmo(0, 0, 0, 0, false);
+
     updateHullMaterial(ctx.time);
     this.backdrop.update(ctx, this.world);
     this.planet.update(ctx, this.world);
@@ -356,9 +415,17 @@ class Game {
     this.weaponFx.update(ctx, this.world);
     this.explosionFx.update(ctx, this.world);
     // The Stage keeps a depth attachment from the previous frame; handing it to
-    // the particle system each frame keeps soft particles correct across resizes
-    // and quality changes (it is null below preset 2, which degrades gracefully).
-    this.particles.setDepthTexture(this.stage.depthTexture);
+    // every billboard-based system each frame keeps soft particles correct
+    // across resizes and quality changes (it is null below preset 2, which
+    // degrades gracefully).
+    //
+    // The engine plumes need this as much as the particles do: a plume is a
+    // camera-facing column that physically intersects the hull it is attached
+    // to, so without the depth fade the quad is hard-clipped by the geometry and
+    // draws a visible straight seam across the ship.
+    const depth = this.stage.depthTexture;
+    this.particles.setDepthTexture(depth);
+    this.engineFx.setDepthTexture?.(depth);
     this.particles.update(ctx, this.world);
     this.selectionVis.update(ctx, this.world);
 

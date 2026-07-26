@@ -17,6 +17,29 @@
      - Everything sizes with clamp() against the viewport so the same layout
        reads at 1280x720 and at 4K without a separate breakpoint pass.
 
+   THE GRID (critique round 1, ui: "the HUD has no shared grid — the production
+   panel is left-anchored with an 18px inset, the command bar is centred and
+   floats 14px off the bottom, the log is right-anchored at a different inset").
+   Section 1 declares ONE inset token and ONE gutter token, plus the widths of
+   the two rails, and every region is placed off them:
+
+       ┌──────────────────────────────────────────────────────┐
+       │  status strip — full bleed between the insets, top 0  │
+       ├────────────┬────────────────────────────┬────────────┤
+       │ production │                            │  event log │
+       │  (rail L,  │        PLAY AREA           │  (rail R,  │
+       │ panels.css)│      focal centre kept      │ selection) │
+       │            │        clear of chrome      │            │
+       │            ├────────────────────────────┤  minimap   │
+       └────────────┴─── command bar ────────────┴────────────┘
+                        bottom baseline = --sf-inset
+
+   `--sf-rail-l` / `--sf-rail-r` mirror the fixed widths `src/ui/panels.css`
+   gives the production panel (344px) and minimap (176px); `--sf-inset`
+   resolves to that file's 14px up to 1440p and only grows past it, so the six
+   regions share one edge even though two files own them. If panels.css ever
+   moves to tokens, it should consume the ones declared here.
+
    Colour tokens are declared here as fallbacks and OVERWRITTEN AT RUNTIME by
    `src/ui/hud.ts` from `src/core/palette.ts` — the palette module is the
    source of truth; these values exist so the boot screen is correct before
@@ -46,18 +69,41 @@
   --font: 'Rajdhani', 'Eurostile', 'DIN Alternate', 'Roboto Condensed', system-ui, sans-serif;
   --mono: 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
 
-  /* -- fluid type scale: min at 1280w, max around 4K -- */
-  --f-xs: clamp(9px, 0.5vw, 15px);
-  --f-sm: clamp(11px, 0.63vw, 18px);
-  --f-md: clamp(13px, 0.78vw, 22px);
-  --f-lg: clamp(16px, 1vw, 29px);
-  --f-xl: clamp(21px, 1.42vw, 42px);
+  /* -- fluid type scale: min at 1280w, max around 4K --
+     Minimums raised from round 1 (9/11px): a 9px tracked cap at 1280x720 is
+     under the brief's legibility bar, and the maxima now keep growing to 4K
+     instead of topping out at 15px on a 3840-wide panel. */
+  --f-xs: clamp(10px, 0.52vw, 17px);
+  --f-sm: clamp(12px, 0.64vw, 21px);
+  --f-md: clamp(14px, 0.78vw, 25px);
+  --f-lg: clamp(17px, 1vw, 32px);
+  --f-xl: clamp(22px, 1.42vw, 46px);
 
   /* -- fluid spacing -- */
   --s1: clamp(3px, 0.2vw, 6px);
   --s2: clamp(6px, 0.4vw, 12px);
   --s3: clamp(10px, 0.7vw, 20px);
   --s4: clamp(16px, 1.1vw, 32px);
+
+  /* -- THE LAYOUT GRID (see file header) --------------------------------- */
+  /* One screen safe area for every HUD region. Resolves to the 14px that
+     panels.css hard-codes at <=2560 wide, and grows on larger panels. */
+  --sf-inset: clamp(14px, 0.55vw, 26px);
+  /* One gutter between adjacent regions. */
+  --sf-gut: clamp(8px, 0.45vw, 18px);
+  /* Height reserved for the top status strip; everything below clears it. */
+  --sf-topbar: clamp(52px, 4.1vw, 108px);
+  /* Right rail column width — shared by the event log and selection panel. */
+  --sf-col: clamp(200px, 15.5vw, 380px);
+  /* Widths of the two sibling regions owned by panels.css — kept in sync with
+     `.sf-build` and `.sf-minimap` there. Those two already consume
+     `--sf-inset` from this block, so the six regions share one edge. */
+  --sf-rail-l: clamp(340px, 21vw, 470px);
+  --sf-rail-r: 176px;
+  /* Edges of the free play channel. The command bar centres inside it, which
+     is what stops it overlapping the production panel at 1280x720. */
+  --sf-safe-l: calc(var(--sf-inset) + var(--sf-rail-l) + var(--sf-gut));
+  --sf-safe-r: calc(var(--sf-inset) + max(var(--sf-col), var(--sf-rail-r)) + var(--sf-gut));
 
   /* -- panel geometry -- */
   --cut: clamp(9px, 0.65vw, 18px);
@@ -238,12 +284,37 @@ body {
   -webkit-user-select: none;
 }
 
+/* Screen-edge scrim. Darkens ONLY the bands the chrome lives in — the top
+   strip, the bottom baseline and the far corners — so HUD type never sits on
+   raw nebula and the panels read against a consistent ground. Deliberately
+   leaves the focal centre alone: the play area must not be dimmed. */
+.sf-edge {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(2, 5, 10, 0.55) 0, rgba(2, 5, 10, 0) calc(var(--sf-topbar) + 5vh)),
+    linear-gradient(0deg, rgba(2, 5, 10, 0.5) 0, rgba(2, 5, 10, 0) 20vh),
+    radial-gradient(125% 105% at 50% 50%, rgba(2, 5, 10, 0) 58%, rgba(2, 5, 10, 0.34) 100%);
+}
+
 /* Worldspace markers sit under the chrome so a bracket never covers a panel. */
 .sf-world {
   position: absolute;
   inset: 0;
   overflow: hidden;
   contain: strict;
+}
+
+/* Every health pip in the frame, in one canvas. See `Hud.drawPips` — the DOM
+   pips it replaces could not scale a bar to a hull's projected size and cost
+   one node per damaged ship. */
+.sf-pipc {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
 /* Full-screen grain + scanlines. Very low opacity — it should be felt, not
@@ -421,26 +492,34 @@ body {
   opacity: 0.8;
 }
 
+/* Health states. The round-1 HUD ran a green/amber/red ramp here and on the
+   worldspace pips, a colour language that appears nowhere else in an otherwise
+   cyan/amber interface (critique round 1, ui). Healthy is now the interface's
+   own accent, and colour is spent only on the two states that need attention. */
+.sf-bar.is-good > i {
+  background: var(--team-player);
+}
 .sf-bar.is-warn > i {
   background: var(--ui-warn);
 }
 .sf-bar.is-bad > i {
   background: var(--ui-bad);
 }
-.sf-bar.is-good > i {
-  background: var(--ui-good);
-}
 
 /* ---------------------------------------------------------------------------
    7. Top bar
    --------------------------------------------------------------------------- */
 
+/* Full bleed between the two insets rather than a centred pill that aligns to
+   nothing (critique round 1: "the top bar is a floating centred pill that
+   aligns to nothing"). Its left edge is now the production panel's left edge
+   and its right edge is the minimap's right edge. */
 .sf-top {
   position: absolute;
   top: 0;
-  left: 50%;
-  transform: translateX(-50%);
-  min-width: clamp(620px, 58vw, 1500px);
+  left: var(--sf-inset);
+  right: var(--sf-inset);
+  min-height: var(--sf-topbar);
 }
 
 .sf-top > .sf-in {
@@ -523,10 +602,16 @@ body {
 
 /* Opposed fleet-strength readout: player fills right-to-left, enemy
    left-to-right, meeting at a centre tick. */
+/* Capped and centred inside the (now full-bleed) top strip: without this the
+   opposed meter stretches to 1500px on a 2560 panel and the strip reads as one
+   long empty rule with a label at each end. */
 .sf-strength {
   display: flex;
   align-items: center;
   gap: var(--s2);
+  width: 100%;
+  max-width: clamp(420px, 46vw, 1000px);
+  margin: 0 auto;
 }
 
 .sf-strength .sf-bar {
@@ -580,19 +665,23 @@ body {
 }
 
 /* ---------------------------------------------------------------------------
-   8. Selection panel (left)
+   8. Selection panel (right rail, above the minimap)
    --------------------------------------------------------------------------- */
 
+/* Round 1 put this at left: 18px / top: 22vh, where it sat directly on top of
+   the production panel — completely at 720p, half at 1440p. It now shares the
+   right rail with the event log: one column, one width, one inset, docked to
+   the same bottom baseline as the minimap it stacks on. */
 .sf-sel {
   position: absolute;
-  left: var(--s3);
-  top: 22vh;
-  width: clamp(224px, 17vw, 430px);
-  max-height: 56vh;
+  right: var(--sf-inset);
+  bottom: calc(var(--sf-inset) + var(--sf-rail-r) + var(--sf-gut));
+  width: var(--sf-col);
+  max-height: min(44vh, 460px);
   display: flex;
   flex-direction: column;
   opacity: 0;
-  transform: translateX(-10px);
+  transform: translateX(10px);
   transition: opacity 0.18s ease, transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
@@ -617,9 +706,13 @@ body {
   border-bottom: var(--hair) solid var(--ui-line);
 }
 
+/* Fades the last row out at the panel's clipped edge instead of guillotining
+   it mid-hairline, which reads as a bug rather than as a scroller. */
 .sf-sel-list {
   min-height: 0;
   padding: var(--s1) var(--s2) 0;
+  -webkit-mask-image: linear-gradient(180deg, #000 0, #000 88%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 0, #000 88%, transparent 100%);
 }
 
 /* -- one row per ship class present in the selection -- */
@@ -723,11 +816,24 @@ body {
    9. Command bar (bottom)
    --------------------------------------------------------------------------- */
 
+/* Docked to the shared bottom baseline (the same --sf-inset the minimap and
+   production panel use) and centred inside the free channel BETWEEN the two
+   rails rather than on the screen centre — which is what kept it from
+   overlapping the production panel at 1280x720. */
 .sf-cmd {
   position: absolute;
-  bottom: 0;
-  left: 50%;
-  transform: translateX(-50%);
+  bottom: var(--sf-inset);
+  left: var(--sf-safe-l);
+  right: var(--sf-safe-r);
+  width: max-content;
+  max-width: 100%;
+  margin-inline: auto;
+  transition: opacity 0.16s linear;
+}
+
+/* Nothing selected: the bar is a hint, not an interface. */
+.sf-cmd.idle {
+  opacity: 0.4;
 }
 
 .sf-cmd > .sf-in {
@@ -739,9 +845,25 @@ body {
 
 .sf-cmd-grp {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: var(--s1);
 }
+
+/* The two modifier groups travel together and leave together. */
+.sf-cmd-mods {
+  display: flex;
+  align-items: stretch;
+  gap: var(--s3);
+}
+
+.sf-cmd-mods.off {
+  display: none;
+}
+
+/* ---- primary verbs ------------------------------------------------------ */
+/* Round 1 gave every one of the fourteen buttons the same weight and made the
+   HOTKEY the largest thing on the face. Here the icon leads, the label names
+   the verb, and the key is a corner glyph. */
 
 .sf-btn {
   position: relative;
@@ -749,10 +871,10 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  min-width: clamp(52px, 4.6vw, 108px);
-  padding: var(--s2) var(--s2);
-  background: transparent;
+  gap: 3px;
+  min-width: clamp(58px, 5vw, 116px);
+  padding: var(--s2) var(--s3) var(--s2) var(--s2);
+  background: linear-gradient(180deg, rgba(120, 180, 225, 0.06), rgba(120, 180, 225, 0));
   border: var(--hair) solid var(--ui-line);
   color: var(--ui-text);
   font-family: var(--font);
@@ -763,6 +885,8 @@ body {
   cursor: pointer;
   pointer-events: auto;
   transition: background-color 0.1s linear, border-color 0.1s linear, color 0.1s linear;
+  /* Chamfer, never a border-radius — the brief calls the rounded-rect "web
+     app" look an automatic failure and every container here is cut. */
   clip-path: polygon(
     0 0,
     calc(100% - 7px) 0,
@@ -771,6 +895,23 @@ body {
     7px 100%,
     0 calc(100% - 7px)
   );
+}
+
+.sf-btn .g {
+  display: block;
+  width: clamp(18px, 1.35vw, 30px);
+  height: clamp(18px, 1.35vw, 30px);
+  color: var(--ui-line-bright);
+}
+
+.sf-btn .g svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.sf-btn .l {
+  line-height: 1;
 }
 
 .sf-btn:hover:not(:disabled) {
@@ -785,7 +926,12 @@ body {
 .sf-btn:disabled {
   color: rgba(125, 149, 171, 0.42);
   border-color: rgba(130, 190, 235, 0.12);
+  background: none;
   cursor: default;
+}
+
+.sf-btn:disabled .g {
+  color: rgba(125, 149, 171, 0.3);
 }
 
 .sf-btn.on {
@@ -794,26 +940,27 @@ body {
   color: #eaf7ff;
 }
 
+/* Subordinate: parked in the tile's bottom-right corner at the smallest size
+   in the HUD, half opacity. It is a reminder, not a label. */
 .sf-btn .k {
+  position: absolute;
+  right: 3px;
+  bottom: 1px;
   font-family: var(--mono);
-  font-size: var(--f-xs);
+  font-size: clamp(9px, 0.42vw, 14px);
   font-weight: 400;
-  letter-spacing: 0.06em;
+  line-height: 1;
+  letter-spacing: 0;
   color: var(--ui-dim);
+  opacity: 0.6;
 }
 
-.sf-btn.on .k,
 .sf-btn:hover:not(:disabled) .k {
   color: var(--ui-line-bright);
+  opacity: 1;
 }
 
-/* Compact variant for formation / stance toggles. */
-.sf-btn.sm {
-  min-width: clamp(38px, 3vw, 72px);
-  padding: var(--s1) var(--s2);
-  font-size: var(--f-xs);
-  letter-spacing: 0.12em;
-}
+/* ---- formation / stance: compact segmented toggles ---------------------- */
 
 .sf-cmd-col {
   display: flex;
@@ -822,13 +969,76 @@ body {
   justify-content: center;
 }
 
-.sf-cmd-col .sf-cap {
+.sf-cmd-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5em;
   padding-left: 2px;
+  white-space: nowrap;
 }
 
-.sf-cmd-row {
+/* The current state, by name. Round 1 showed it nowhere. */
+.sf-state {
+  font-family: var(--font);
+  font-size: var(--f-xs);
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--team-player);
+}
+
+/* One continuous strip with shared internal hairlines — a segmented control,
+   not six free-standing buttons. */
+.sf-seg {
   display: flex;
-  gap: var(--s1);
+  border: var(--hair) solid var(--ui-line);
+  background: rgba(8, 14, 22, 0.35);
+}
+
+.sf-seg-b {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: clamp(26px, 2.1vw, 46px);
+  height: clamp(22px, 1.7vw, 38px);
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  border-left: var(--hair) solid var(--ui-line);
+  color: var(--ui-dim);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 0.1s linear, color 0.1s linear;
+}
+
+.sf-seg-b:first-child {
+  border-left: 0;
+}
+
+.sf-seg-b svg {
+  display: block;
+  width: 74%;
+  height: 74%;
+}
+
+.sf-seg-b:hover:not(:disabled) {
+  background: rgba(95, 208, 255, 0.1);
+  color: var(--ui-text);
+}
+
+.sf-seg-b:disabled {
+  color: rgba(125, 149, 171, 0.28);
+  cursor: default;
+}
+
+/* Active segment: the only filled cell in the strip, with a top rule so the
+   current state is legible as a shape even before the header is read. */
+.sf-seg-b.on {
+  background: rgba(95, 208, 255, 0.18);
+  color: #eaf7ff;
+  box-shadow: inset 0 2px 0 var(--team-player);
 }
 
 /* -- tooltip -- */
@@ -869,35 +1079,74 @@ body {
    10. Event log (right)
    --------------------------------------------------------------------------- */
 
+/* On the right rail, same inset and same column width as the selection panel,
+   clearing the top strip by one gutter. The block carries its own gradient
+   scrim so log contrast is independent of whatever nebula is behind it —
+   round 1 had it sitting raw on a bright backdrop. */
 .sf-log {
   position: absolute;
-  right: var(--s3);
-  top: calc(var(--s3) + clamp(58px, 5.2vw, 130px));
-  width: clamp(206px, 16vw, 400px);
+  right: var(--sf-inset);
+  top: calc(var(--sf-topbar) + var(--sf-gut));
+  width: var(--sf-col);
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 2px;
+  padding: var(--s2) 0;
   pointer-events: none;
 }
 
+/* The scrim itself. A pseudo-element rather than a background on the block so
+   the vertical feather can be masked without also fading the type: the mask
+   would otherwise eat the first and last lines. Paints below the lines because
+   both are positioned and it comes first in tree order. */
+.sf-log::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    rgba(4, 8, 13, 0) 0%,
+    rgba(4, 8, 13, 0.42) 42%,
+    rgba(4, 8, 13, 0.78) 100%
+  );
+  -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 7%, #000 91%, transparent 100%);
+  mask-image: linear-gradient(180deg, transparent 0, #000 7%, #000 91%, transparent 100%);
+}
+
 .sf-log-line {
+  position: relative;
   display: flex;
   align-items: baseline;
   gap: var(--s2);
   width: 100%;
-  padding: 2px var(--s2) 2px var(--s2);
-  border-right: 2px solid var(--ui-line);
-  background: linear-gradient(90deg, transparent, rgba(6, 11, 18, 0.55));
+  padding: 2px calc(var(--s2) + 5px) 2px var(--s2);
   font-size: var(--f-xs);
   letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--ui-text);
+  /* Belt and braces with the scrim: the log can end up over a lit planet limb
+     and still has to read. */
+  text-shadow: 0 1px 3px rgba(2, 5, 9, 0.9);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   justify-content: flex-end;
   opacity: 0;
+}
+
+/* Severity tick: a FIXED-length rule aligned to the row's cap height, not a
+   full-bleed border of whatever height the row happened to be. */
+.sf-log-line::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  top: 50%;
+  width: 2px;
+  height: 0.95em;
+  margin-top: -0.475em;
+  background: currentColor;
+  opacity: 0.85;
 }
 
 .sf-log-line .x {
@@ -915,18 +1164,48 @@ body {
   flex: none;
 }
 
-.sf-log-line.warn {
-  color: var(--ui-warn);
-  border-right-color: var(--ui-warn);
+/* Repeat badge. Empty for a single occurrence, so it costs nothing when the
+   event did not repeat. */
+.sf-log-line .n {
+  font-family: var(--mono);
+  font-size: 0.92em;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--ui-text);
+  flex: none;
+}
+
+.sf-log-line .n:empty {
+  display: none;
+}
+
+/* Severity, not one amber for everything (critique round 1):
+   loss = muted red, alert = full red, warn = amber, info = cyan. */
+.sf-log-line.loss {
+  color: #d9705f;
 }
 
 .sf-log-line.alert {
   color: var(--ui-bad);
-  border-right-color: var(--ui-bad);
+  font-weight: 600;
+}
+
+.sf-log-line.warn {
+  color: var(--ui-warn);
+}
+
+.sf-log-line.info {
+  color: var(--ui-res);
 }
 
 .sf-log-line.in {
   animation: sf-log-in 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* A merge into a live line pulses it rather than re-running the entry slide —
+   the event is a repeat, not an arrival. */
+.sf-log-line.bump {
+  animation: sf-log-bump 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 @keyframes sf-log-in {
@@ -937,6 +1216,15 @@ body {
   to {
     opacity: 1;
     transform: none;
+  }
+}
+
+@keyframes sf-log-bump {
+  0% {
+    background: rgba(150, 215, 255, 0.16);
+  }
+  100% {
+    background: transparent;
   }
 }
 
@@ -1001,39 +1289,10 @@ body {
   border-bottom-width: 1.5px;
 }
 
-/* -- health / shield pips floating above a damaged hull -- */
-.sf-pip {
-  width: clamp(26px, 2.1vw, 54px);
-  margin-left: calc(clamp(26px, 2.1vw, 54px) / -2);
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.sf-pip > b {
-  display: block;
-  height: clamp(2px, 0.17vw, 4px);
-  background: rgba(0, 0, 0, 0.55);
-  outline: var(--hair) solid rgba(0, 0, 0, 0.4);
-}
-
-.sf-pip > b > i {
-  display: block;
-  height: 100%;
-  width: 100%;
-  background: var(--ui-good);
-}
-
-.sf-pip > b.sh > i {
-  background: var(--ui-res);
-}
-
-.sf-pip.warn > b:first-child > i {
-  background: var(--ui-warn);
-}
-.sf-pip.bad > b:first-child > i {
-  background: var(--ui-bad);
-}
+/* -- health / shield pips --
+   No rules here any more: pips are drawn into `.sf-pipc` by Hud.drawPips.
+   As DOM they were fixed-size nodes with percentage fills, which is exactly
+   why a 20 px fighter and a 2 km capital carried the same 40 px dash. */
 
 /* -- attack-target reticle -- */
 .sf-ret {
@@ -1152,11 +1411,15 @@ body {
   );
 }
 
+/* Sits on the grid directly under the status strip, centred in the play
+   channel rather than on the raw screen centre. */
 .sf-alert {
   position: absolute;
-  left: 50%;
-  top: clamp(76px, 7vw, 190px);
-  transform: translateX(-50%);
+  left: var(--sf-safe-l);
+  right: var(--sf-safe-r);
+  width: max-content;
+  margin-inline: auto;
+  top: calc(var(--sf-topbar) + var(--sf-gut) * 2);
   display: none;
   align-items: center;
   gap: var(--s2);
@@ -1181,24 +1444,54 @@ body {
    13. Adaptation
    --------------------------------------------------------------------------- */
 
-/* Short viewports (720p and laptop 16:10) — reclaim vertical space. */
-@media (max-height: 800px) {
-  .sf-sel {
-    top: 17vh;
-    max-height: 60vh;
+/* Short viewports (720p and laptop 16:10) — reclaim vertical space. The right
+   rail has to hold the log, the selection panel and the minimap inside 720px,
+   so the panel gets a hard cap rather than a percentage. */
+@media (max-height: 820px) {
+  :root {
+    --sf-topbar: 52px;
   }
+  .sf-sel {
+    max-height: 300px;
+  }
+  /* Extra right padding so the corner hotkey glyph never touches the label
+     once the tile has lost its vertical breathing room. */
   .sf-btn {
+    padding: var(--s1) 15px var(--s1) var(--s2);
+    min-width: 66px;
+  }
+  .sf-cmd > .sf-in {
+    gap: var(--s2);
     padding: var(--s1) var(--s2);
   }
 }
 
-/* Narrow viewports — drop the top bar to the essentials width. */
-@media (max-width: 1100px) {
-  .sf-top {
-    min-width: 92vw;
+/* Narrow viewports — the play channel between the two rails gets tight, so
+   the command bar sheds width before it can collide with either rail. */
+@media (max-width: 1500px) {
+  .sf-cmd > .sf-in {
+    gap: var(--s2);
   }
-  .sf-log {
-    width: clamp(170px, 22vw, 260px);
+  .sf-cmd-mods {
+    gap: var(--s2);
+  }
+  .sf-seg-b {
+    width: 26px;
+  }
+  .sf-btn {
+    min-width: 58px;
+  }
+}
+
+/* Below this the right rail cannot carry a 200px column beside a 344px
+   production panel and a centred command bar; the rail narrows to the minimap
+   width and the log rides on top of it. */
+@media (max-width: 1180px) {
+  :root {
+    --sf-col: 190px;
+  }
+  .sf-btn .l {
+    display: none;
   }
 }
 
@@ -1207,6 +1500,7 @@ body {
   .sf-ret > u,
   .sf-arrow > p,
   .sf-alert.on,
+  .sf-log-line.bump,
   .sf-supply.full .sf-val {
     animation: none;
   }

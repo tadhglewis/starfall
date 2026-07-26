@@ -25,6 +25,38 @@
  * COORDINATE CONVENTION (see core/registry.ts): hulls are modelled facing +Z
  * with +Y up, so the instance basis is [right, up, forward] with
  * right = up x forward.
+ *
+ * ---------------------------------------------------------------------------
+ * DISTANCE BEHAVIOUR (critique round 1, scale: "at fleet distance every capital
+ * is an identical tan speckled grain — class is unreadable, team colour is
+ * unreadable")
+ * ---------------------------------------------------------------------------
+ * Three things are done here, all of them the *opposite* of what a naive
+ * renderer does as a ship recedes:
+ *
+ *   1. TEAM COLOUR IS PUSHED UP, NOT DOWN. `aTeamPrimary` / `aTeamSecondary`
+ *      are per-instance, so they are interpolated per ship between the natural
+ *      close-up paint and a chroma-boosted "fleet range" paint keyed off the
+ *      hull's APPARENT PIXEL SIZE. Close up the paint is a subtle sprayed
+ *      stripe; at 50 px it is a saturated band, which is the read Homeworld
+ *      Remastered fleet shots have (grey wedge + one strong colour band).
+ *
+ *   2. CLASS IS ENCODED AS VALUE. The same tables give each hull-size band its
+ *      own paint value and its own primary/trim convergence, so once geometry
+ *      has stopped resolving a super-capital is a bright wide band, a frigate a
+ *      mid band and a corvette a dark one. Team = hue, class = value.
+ *
+ *   3. LOD IS CHOSEN IN PIXELS, NOT IN HULL RADII. The old thresholds were
+ *      `CONFIG.lodSwitch * radius`, which is only an angular size at one exact
+ *      FOV and one exact resolution — change either (the camera rig now uses a
+ *      40 deg lens) and dense meshes are held far past the point where they
+ *      alias into the "speckled grain" the critique names. The switch is now a
+ *      true projected-pixel diameter derived from the same config numbers, and
+ *      trimmed so hulls drop to the flat LOD2 block and then to the impostor
+ *      slightly sooner than they used to.
+ *
+ * The impostor itself is no longer a blob: it is a lit, tapered hull silhouette
+ * with a team band and a hot drive, see IMPOSTOR_VERT / IMPOSTOR_FRAG.
  */
 
 import * as THREE from 'three';
@@ -32,7 +64,14 @@ import { CONFIG } from '../core/config';
 import { INSTANCE_ATTRS, type RenderContext, type RenderSystem } from '../core/contracts';
 import { HULL, PALETTES } from '../core/palette';
 import { SHIP_SPECS } from '../core/registry';
-import { HullSize, SHIP_CLASS_COUNT, type QualitySettings, type ShipClass } from '../core/types';
+import {
+  HullSize,
+  SHIP_CLASS_COUNT,
+  TEAM_COUNT,
+  type QualitySettings,
+  type ShipClass,
+  type Team,
+} from '../core/types';
 import type { World } from '../sim/world';
 import { LOD_COUNT, MAX_VARIANTS, type ShipLibrary } from '../ships/library';
 import { createHullDepthMaterial } from './hullMaterial';
@@ -45,14 +84,159 @@ import { createHullDepthMaterial } from './hullMaterial';
 export const LOD_IMPOSTOR = 3;
 
 /**
- * Minimum angular size of an impostor, in radians. Below roughly this a ship
- * disappears into sub-pixel noise and a 400-strong wing reads as empty space,
- * which is worse than slightly-too-big dots. ~0.0035 rad is ~5 px at 1080p/45deg.
+ * Minimum on-screen size of an impostor, in CSS pixels (half-extents). Below
+ * roughly this a ship disappears into sub-pixel noise and a 400-strong wing
+ * reads as empty space, which is worse than slightly-too-big motes.
+ *
+ * Expressed in pixels rather than radians (it used to be a fixed 0.0035 rad) so
+ * it holds at any FOV and any resolution — the camera rig now runs a 40 deg lens.
+ *
+ * Round 2 trimmed 6.5/2.4 to 5.2/2.0: the floor is a size LIE (it inflates a
+ * sub-pixel hull to a readable one), and at 6.5 px it was firing from ~3.7 km
+ * out, which flattened the whole far tier onto one apparent size — the critique's
+ * "everything at the same apparent size ... nothing recedes". At 5.2 px the lie
+ * starts ~25% further out and the size ladder survives further into the frame,
+ * while a 400-strong wing still cannot dissolve into empty space.
  */
-const IMPOSTOR_MIN_ANGLE = 0.0035;
+const IMPOSTOR_MIN_LEN_PX = 5.2;
+const IMPOSTOR_MIN_WID_PX = 2.0;
 
-/** Impostor quad radius as a multiple of the hull's bounding radius. */
-const IMPOSTOR_RADIUS_SCALE = 1.15;
+/** Impostor quad half-length as a multiple of the hull's bounding radius. */
+const IMPOSTOR_RADIUS_SCALE = 1.1;
+
+/**
+ * AERIAL PERSPECTIVE ON THE IMPOSTOR LAYER.
+ *
+ * Critique round 2, measured: "Michelson contrast on the far mothership, a
+ * mid-depth destroyer and the near destroyer in 03-battle is 0.784, 0.788, 0.783
+ * — identical to three decimals across the full depth of the engagement", and
+ * "the fleet is a decal sheet pasted on a lightbox". The hull MESH path is being
+ * fixed in hullMaterial.ts, but the impostor batch is a separate shader that
+ * `GLSL_HAZE` never reached, and at fleet framing most of the ships in frame ARE
+ * impostors — so the far tier would still have come back flat.
+ *
+ * The impostor writes PREMULTIPLIED alpha, which makes this free and exact:
+ * attenuating alpha blends the hull toward whatever is behind it, and what is
+ * behind it is the sky in that exact view direction. No cube sample, no extra
+ * uniform, no dependency on the Backdrop instance — one CPU-side float per
+ * instance, computed from a distance the loop already has.
+ *
+ * Calibrated to the critique's own acceptance test: "nothing inside 3 km
+ * receives any haze at all" and "the far plane never blends more than 40%".
+ * Contrast against sky scales with alpha, so a hull at 12 km keeps
+ * 1 - 0.42*(1-exp(-9/9)) = 0.73 of its contrast and one at 30 km keeps 0.59,
+ * decreasing monotonically — which is the ordering the reviewer measured as
+ * absent (and, at one point, as non-monotonic).
+ */
+const IMPOSTOR_HAZE_START = 3000;
+const IMPOSTOR_HAZE_SCALE = 9000;
+const IMPOSTOR_HAZE_MAX = 0.42;
+/**
+ * Fraction of the recede the DRIVE resists. A receding hull must lose contrast,
+ * but a distant wing must not lose its light signature — the drive is the only
+ * faction/class cue left at 6 px, and round 1 rejected a fleet that "reads as
+ * empty space" far more harshly than one that reads as motes.
+ */
+const IMPOSTOR_DRIVE_KEEP = 0.55;
+
+/**
+ * Pixels per radian of the reference frame the LOD table in `CONFIG.lodSwitch`
+ * was authored against: 1440 px tall, 45 deg vertical FOV.
+ * `1440 / (2 * tan(22.5deg))`.
+ */
+const REF_PX_PER_RAD = 1738.6;
+
+/**
+ * Per-level trim on the LOD switch distances, applied on top of
+ * `CONFIG.lodSwitch`. <1 drops to the simpler mesh sooner.
+ *
+ * Critique, scale: a 30 000-triangle destroyer rasterised into 40 px is not
+ * detail, it is aliasing — "flat mid-tan with residual noise, the worst possible
+ * fleet-range read". Switching down earlier gives the clean value block that
+ * reads as a hull instead.
+ */
+const LOD_PX_TRIM: [number, number, number] = [0.9, 0.85, 0.82];
+
+/**
+ * Extra trim on the impostor threshold per hull-size band (multiplies
+ * `LOD_PX_TRIM[2]`). Smaller = becomes an impostor at a LARGER pixel size.
+ *
+ * The LOD2 triangle budget is 180 tris for a fighter and 900 for a frigate
+ * (contracts.ts `LOD_BUDGET`), so a fighter's mesh runs out of silhouette long
+ * before a capital's does — and a 25 px hull made of 180 aliasing triangles is
+ * exactly the "identical tan speckled grain" the critique rejected. Below these
+ * sizes the authored impostor (lit wedge + team band + drive) reads better than
+ * the mesh it replaces.
+ */
+const IMPOSTOR_TRIM_BY_SIZE: Record<HullSize, number> = {
+  [HullSize.Fighter]: 0.62,
+  [HullSize.Corvette]: 0.72,
+  [HullSize.Frigate]: 0.86,
+  [HullSize.Capital]: 1,
+  [HullSize.SuperCapital]: 1,
+  [HullSize.Utility]: 0.76,
+};
+
+/**
+ * Apparent hull DIAMETER, in pixels, over which paint stays natural and under
+ * which it is fully pushed to the fleet-range read. Interpolated in between.
+ */
+const PAINT_FAR_PX = 60;
+const PAINT_NEAR_PX = 240;
+
+/**
+ * Fleet-range paint: chroma multiplier about the colour's own luminance, and
+ * the value multiplier applied afterwards. Team colour has to survive being
+ * averaged with the bone hull inside 40 px, so it is pushed well past the
+ * close-up paint — the close-up paint is unchanged.
+ */
+const PAINT_FAR_CHROMA = 2.1;
+const PAINT_FAR_VALUE = 1.18;
+const TRIM_FAR_CHROMA = 2.3;
+const TRIM_FAR_VALUE = 1.02;
+
+/**
+ * CLASS = VALUE. Multiplies the fleet-range paint value per hull-size band, so
+ * at ranges where geometry no longer resolves the size ladder is still readable
+ * as a brightness ladder.
+ */
+const PAINT_VALUE_BY_SIZE: Record<HullSize, number> = {
+  [HullSize.Fighter]: 0.80,
+  [HullSize.Corvette]: 0.90,
+  [HullSize.Frigate]: 1.04,
+  [HullSize.Capital]: 1.18,
+  [HullSize.SuperCapital]: 1.32,
+  [HullSize.Utility]: 0.96,
+};
+
+/**
+ * How far the trim colour converges onto the primary at fleet range, per size
+ * band. Capitals become one broad saturated band; strike craft keep the dark
+ * two-tone, so the two classes do not average to the same mid value.
+ */
+const TRIM_CONVERGE_BY_SIZE: Record<HullSize, number> = {
+  [HullSize.Fighter]: 0.10,
+  [HullSize.Corvette]: 0.26,
+  [HullSize.Frigate]: 0.52,
+  [HullSize.Capital]: 0.78,
+  [HullSize.SuperCapital]: 0.90,
+  [HullSize.Utility]: 0.38,
+};
+
+/**
+ * Impostor silhouette proportion (length : width) per hull-size band. Bounding
+ * radii are near-spherical for every hull, so the readable proportion has to be
+ * authored here — this is what makes a distant frigate a long wedge and a
+ * distant fighter a short winged dart rather than the same dot.
+ */
+const IMPOSTOR_ASPECT_BY_SIZE: Record<HullSize, number> = {
+  [HullSize.Fighter]: 2.0,
+  [HullSize.Corvette]: 2.6,
+  [HullSize.Frigate]: 3.4,
+  [HullSize.Capital]: 4.0,
+  [HullSize.SuperCapital]: 4.4,
+  [HullSize.Utility]: 2.3,
+};
 
 /** Seconds a freshly spawned or launching hull takes to dissolve in. */
 const SPAWN_FADE = 0.8;
@@ -96,6 +280,14 @@ const _viewProj = /* @__PURE__ */ new THREE.Matrix4();
 const _frustum = /* @__PURE__ */ new THREE.Frustum();
 /** 6 planes x (nx, ny, nz, d), extracted once per frame. */
 const _planes = /* @__PURE__ */ new Float32Array(24);
+/** Viewport size, refilled every frame by `renderer.getSize`. */
+const _size = /* @__PURE__ */ new THREE.Vector2(1920, 1080);
+/** Key-light direction in view space, refilled every frame. */
+const _sunView = /* @__PURE__ */ new THREE.Vector3();
+/** World-space direction TO the key light — matches renderer.ts's sun. */
+const _sunWorld = /* @__PURE__ */ new THREE.Vector3(
+  CONFIG.sunDir[0], CONFIG.sunDir[1], CONFIG.sunDir[2],
+).normalize();
 
 // ---------------------------------------------------------------------------
 // Buckets
@@ -134,50 +326,82 @@ interface Bucket {
 // Impostor shader
 // ---------------------------------------------------------------------------
 
+/**
+ * IMPOSTOR — a ship, not a mote.
+ *
+ * Critique, scale: "make the impostor path actually look like a ship silhouette
+ * with a drive glow rather than a blob". The old pass was an additive radial
+ * falloff, which can only ever add light to the nebula: it could never produce
+ * the dark tapered wedge a hull actually is, and it had no value structure at
+ * all. This one:
+ *
+ *   - builds a real half-width profile along the spine (tapered nose, broad
+ *     shoulder, narrowed tail, one sponson/wing break) so the alpha edge is a
+ *     silhouette, antialiased from its own screen-space derivative;
+ *   - shades that silhouette with the scene key light using a cylindrical
+ *     cross-section normal, so it has a lit side and a dark side — the value
+ *     contrast that makes it read as a metal object at 10 px;
+ *   - carries the fleet-range team colour as a painted belt;
+ *   - writes PREMULTIPLIED alpha, so the hull occludes the background (grey
+ *     wedge) while the drive still adds light on top of it (bloom source).
+ */
 const IMPOSTOR_VERT = /* glsl */ `
 attribute vec3 iPos;
 attribute vec3 iFwd;
 attribute vec3 iPrimary;
 attribute vec3 iEngine;
-attribute float iSize;
+attribute float iSize;   // half LENGTH in metres, already floored to min pixels
+attribute float iShape;  // effective length : width ratio
+attribute float iDrive;  // drive count, 1..4
 attribute float iFade;
 attribute float iSeed;
+/** 1 = full contrast, <1 = receded toward sky. See IMPOSTOR_HAZE_*. */
+attribute float iSolid;
 
 uniform vec3 uHull;
 
 varying vec2 vQuad;
+varying vec2 vAx;
 varying vec3 vHull;
+varying vec3 vTeam;
 varying vec3 vEngine;
-varying float vEngX;
 varying float vFade;
 varying float vSeed;
+varying float vDrive;
+varying float vSolid;
 
 void main() {
   vec4 mv = modelViewMatrix * vec4(iPos, 1.0);
 
-  // Project the hull's forward axis into view space. Its screen-plane length
-  // is the foreshortening factor: 1 = broadside (long blob), 0 = nose-on
-  // (round blob). This is what stops a wing of impostors reading as identical
-  // circles regardless of heading.
+  // Project the hull's forward axis into view space. Its screen-plane length is
+  // the foreshortening factor: 1 = broadside (full length), 0 = nose-on (the
+  // hull collapses onto its own cross-section). This is what stops a wing of
+  // impostors reading as identical shapes regardless of heading.
   vec3 fv = (modelViewMatrix * vec4(iFwd, 0.0)).xyz;
   vec2 dir = fv.xy;
   float dl = length(dir);
   vec2 ax = dl > 1e-4 ? dir / dl : vec2(1.0, 0.0);
-  float elong = mix(1.0, 2.3, clamp(dl, 0.0, 1.0));
+
+  float halfW = iSize / max(iShape, 1.0);
+  float halfL = mix(halfW, iSize, clamp(dl, 0.0, 1.0));
 
   vQuad = position.xy;
   // Stretch along the projected forward axis, then rotate that 2D frame into
-  // view space (ax = local +x, perp(ax) = local +y).
-  vec2 s = vec2(position.x * elong, position.y) * iSize;
-  mv.xy += ax * s.x + vec2(-ax.y, ax.x) * s.y;
+  // view space (ax = local +x = nose, perp(ax) = local +y).
+  mv.xy += ax * (position.x * halfL) + vec2(-ax.y, ax.x) * (position.y * halfW);
 
-  vHull = mix(uHull, iPrimary, 0.55);
+  vAx = ax;
+  vHull = uHull;
+  // The fleet-range paint is authored bright enough to survive being averaged
+  // with bone hull inside a mesh; on the impostor it IS the surface, so it is
+  // knocked back to sit near the hull's own value. A distant fighter must never
+  // out-glow a nearer frigate — the drive is the only thing allowed to.
+  vTeam = iPrimary * 0.72;
   vEngine = iEngine;
-  // Drive dot sits at the aft end, but slides to centre as the ship turns
-  // nose-on and the engines hide behind the hull.
-  vEngX = -0.52 * clamp((elong - 1.0) / 1.3, 0.0, 1.0);
   vFade = iFade;
   vSeed = iSeed;
+  vDrive = iDrive;
+  vSolid = iSolid;
 
   gl_Position = projectionMatrix * mv;
 }
@@ -185,34 +409,78 @@ void main() {
 
 const IMPOSTOR_FRAG = /* glsl */ `
 uniform float uTime;
+uniform vec3 uSunView;   // direction TO the key light, view space
 
 varying vec2 vQuad;
+varying vec2 vAx;
 varying vec3 vHull;
+varying vec3 vTeam;
 varying vec3 vEngine;
-varying float vEngX;
 varying float vFade;
 varying float vSeed;
+varying float vDrive;
+varying float vSolid;
 
 void main() {
-  // Elliptical soft body: the quad is stretched in view space but vQuad stays
-  // circular, so a plain radial falloff yields the stretched silhouette.
-  float r = length(vQuad);
-  float body = smoothstep(1.0, 0.12, r);
-  body *= body;
+  float x = clamp(vQuad.x, -1.0, 1.0);   // +1 = nose, -1 = stern
+  float y = vQuad.y;
 
-  vec3 col = vHull * body;
+  // -- silhouette: half width along the spine --------------------------------
+  float prof = sqrt(max(0.0, 1.0 - x * x * 0.96));
+  prof *= mix(1.0, 0.30, smoothstep(-0.05, 1.0, x));   // long tapered nose
+  prof *= mix(1.0, 0.80, smoothstep(-0.2, -1.0, x));   // narrowed tail
+  prof += 0.22 * exp(-40.0 * (x + 0.18) * (x + 0.18)); // sponson / wing break
+  prof = max(prof, 1e-4);
 
-  // Hot drive core with exponential falloff — a real bloom source, not a flat
-  // additive disc.
-  float ed = length(vQuad - vec2(vEngX, 0.0));
-  float glow = exp(-ed * ed * 22.0);
-  float flick = 0.86 + 0.14 * sin(uTime * (7.0 + vSeed * 9.0) + vSeed * 31.4);
-  col += vEngine * (glow * 2.3 * flick);
+  float d = abs(y) / prof;
+  // Screen-space derivative gives free, resolution-correct antialiasing on a
+  // shape that is often only six pixels across.
+  float aa = clamp(fwidth(d), 0.06, 0.9);
+  float body = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, d);
 
-  float a = clamp(body * 0.85 + glow * 0.9, 0.0, 1.0) * vFade;
-  if (a < 0.004) discard;
+  // -- key light on a cylindrical cross-section ------------------------------
+  float ny = clamp(y / prof, -1.0, 1.0);
+  float nz = sqrt(max(0.0, 1.0 - ny * ny));
+  vec3 n = vec3(vec2(-vAx.y, vAx.x) * ny, nz);
+  float lam = max(dot(n, uSunView), 0.0);
+  float lit = 0.14 + 1.05 * lam * lam;                 // hard terminator
+  lit *= mix(0.72, 1.0, smoothstep(-1.0, 0.2, x));     // aft sits in its own shade
 
-  gl_FragColor = vec4(col, a);
+  // -- team band -------------------------------------------------------------
+  // A broad painted belt over the forward two thirds. At this range the belt is
+  // the only thing carrying faction identity, so it is wide and saturated.
+  // The reference read is a GREY WEDGE WITH ONE COLOUR BAND, not a coloured
+  // blob — so the hull keeps most of the silhouette and a narrow belt carries
+  // the faction. The fleet-range team colour is several times brighter than the
+  // hull, so even a 10% tint outside the belt would swamp it.
+  float band = smoothstep(0.50, 0.12, abs(x + 0.10));
+  vec3 col = mix(vHull, vTeam, 0.09 + 0.63 * band) * lit;
+  // Bright chamfer along the lit rim keeps the silhouette crisp against nebula.
+  col += vTeam * (smoothstep(0.72, 1.0, d) * lam * 0.32);
+
+  // -- drives ----------------------------------------------------------------
+  float gx = (x + 0.90) * 3.4;
+  float gw = 0.20 + 0.11 * vDrive;
+  float gy = y / gw;
+  float glow = exp(-(gx * gx + gy * gy) * 2.1);
+  float flick = 0.88 + 0.12 * sin(uTime * (6.0 + vSeed * 8.0) + vSeed * 31.4);
+  // The drive is the most reliable faction cue at this size (the two fleets'
+  // paint is warm-on-warm but their drive colours are cyan vs amber), so it is
+  // deliberately the brightest thing on the impostor.
+  vec3 emis = vEngine * (glow * (1.55 + 0.55 * vDrive) * flick) * vFade
+            * mix(vSolid, 1.0, ${IMPOSTOR_DRIVE_KEEP.toFixed(2)});
+
+  // AERIAL PERSPECTIVE. Premultiplied alpha means attenuating coverage IS a
+  // blend toward the sky radiance in this exact view direction, so one multiply
+  // buys the depth cue the critique measured as absent (0.784 / 0.788 / 0.783
+  // across the whole engagement). Body only — the drive keeps its signature.
+  float a = clamp(body, 0.0, 1.0) * vFade * vSolid;
+  float peak = max(max(emis.r, emis.g), emis.b);
+  if (a < 0.004 && peak < 0.004) discard;
+
+  // Premultiplied: rgb already carries the coverage, so emissive can exceed the
+  // alpha and read as light instead of paint.
+  gl_FragColor = vec4(col * a + emis, a);
 
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
@@ -259,11 +527,32 @@ export class FleetRenderer implements RenderSystem {
   // -- per-class constants, hoisted out of the frame loop -------------------
   private readonly clsRadius = new Float32Array(SHIP_CLASS_COUNT);
   private readonly clsJitter = new Float32Array(SHIP_CLASS_COUNT);
-  /** LOD switch distances (already multiplied by the hull radius). */
-  private readonly clsLodDist = new Float32Array(SHIP_CLASS_COUNT * 3);
+  /**
+   * LOD switch distances per hull radius, BEFORE the per-frame pixel scale.
+   * `dist < radius * clsLodK[n] * pxScale` selects LOD n; see `update`.
+   */
+  private readonly clsLodK = new Float32Array(3);
+  /** Per-class impostor switch distance per hull radius; see IMPOSTOR_TRIM_BY_SIZE. */
+  private readonly clsImpK = new Float32Array(SHIP_CLASS_COUNT);
   /** 1 = capital-scale hull, never allowed to drop to an impostor. */
   private readonly clsNoImpostor = new Uint8Array(SHIP_CLASS_COUNT);
   private readonly clsCapacity = new Int32Array(SHIP_CLASS_COUNT);
+  /** Impostor silhouette proportion and drive count, per class. */
+  private readonly clsAspect = new Float32Array(SHIP_CLASS_COUNT);
+  private readonly clsDrives = new Float32Array(SHIP_CLASS_COUNT);
+
+  /**
+   * Per (team, class) paint tables, RGB triplets.
+   *
+   * `*Near` is the authored close-up paint, `*Far` is the fleet-range read
+   * (chroma boosted, value laddered by hull size). The write loop lerps between
+   * them by apparent pixel size — critique, scale: team colour and class must
+   * get MORE legible as a hull recedes, not less.
+   */
+  private readonly paintNear = new Float32Array(TEAM_COUNT * SHIP_CLASS_COUNT * 3);
+  private readonly paintFar = new Float32Array(TEAM_COUNT * SHIP_CLASS_COUNT * 3);
+  private readonly trimNear = new Float32Array(TEAM_COUNT * SHIP_CLASS_COUNT * 3);
+  private readonly trimFar = new Float32Array(TEAM_COUNT * SHIP_CLASS_COUNT * 3);
 
   // -- selection lookup ----------------------------------------------------
   private readonly selFlags = new Uint8Array(CONFIG.maxShips);
@@ -277,8 +566,12 @@ export class FleetRenderer implements RenderSystem {
   private readonly impPrimary: Float32Array;
   private readonly impEngine: Float32Array;
   private readonly impSize: Float32Array;
+  private readonly impShape: Float32Array;
+  private readonly impDrive: Float32Array;
   private readonly impFade: Float32Array;
   private readonly impSeed: Float32Array;
+  /** Aerial-perspective survival factor per instance; see IMPOSTOR_HAZE_*. */
+  private readonly impSolid: Float32Array;
   private readonly impAttrs: THREE.InstancedBufferAttribute[] = [];
 
   constructor(
@@ -294,21 +587,27 @@ export class FleetRenderer implements RenderSystem {
     this.buckets = new Array<Bucket | null>(SHIP_CLASS_COUNT * LOD_COUNT * MAX_VARIANTS).fill(null);
     this.depthMaterial = createHullDepthMaterial();
 
+    for (let i = 0; i < 3; i++) this.clsLodK[i] = CONFIG.lodSwitch[i] * LOD_PX_TRIM[i];
+
     for (let c = 0; c < SHIP_CLASS_COUNT; c++) {
       const spec = SHIP_SPECS[c as ShipClass];
       this.clsRadius[c] = spec.radius;
       this.clsJitter[c] = JITTER_BY_SIZE[spec.size];
-      this.clsLodDist[c * 3 + 0] = CONFIG.lodSwitch[0] * spec.radius;
-      this.clsLodDist[c * 3 + 1] = CONFIG.lodSwitch[1] * spec.radius;
-      this.clsLodDist[c * 3 + 2] = CONFIG.lodSwitch[2] * spec.radius;
       this.clsNoImpostor[c] =
         spec.size === HullSize.Capital || spec.size === HullSize.SuperCapital ? 1 : 0;
+      this.clsAspect[c] = IMPOSTOR_ASPECT_BY_SIZE[spec.size];
+      this.clsImpK[c] = this.clsLodK[2] * IMPOSTOR_TRIM_BY_SIZE[spec.size];
+      // Real drive count from the ship table, so an impostor's light signature
+      // is class-specific (one dot for a fighter, a wide bar for a frigate).
+      this.clsDrives[c] = Math.max(1, Math.min(4, spec.engines.length));
       const variants = Math.max(1, library.variantCount(c as ShipClass));
       this.clsCapacity[c] = Math.min(
         CONFIG.maxShips,
         Math.max(8, Math.ceil((CAPACITY_BY_SIZE[spec.size] / variants) * 1.4)),
       );
     }
+
+    this.buildPaintTables();
 
     // --- impostor batch, allocated once at the world ship cap -------------
     const cap = CONFIG.maxShips;
@@ -317,8 +616,11 @@ export class FleetRenderer implements RenderSystem {
     this.impPrimary = new Float32Array(cap * 3);
     this.impEngine = new Float32Array(cap * 3);
     this.impSize = new Float32Array(cap);
+    this.impShape = new Float32Array(cap);
+    this.impDrive = new Float32Array(cap);
     this.impFade = new Float32Array(cap);
     this.impSeed = new Float32Array(cap);
+    this.impSolid = new Float32Array(cap);
 
     this.impGeo = new THREE.InstancedBufferGeometry();
     this.impGeo.setAttribute(
@@ -341,22 +643,32 @@ export class FleetRenderer implements RenderSystem {
     addImp('iPrimary', this.impPrimary, 3);
     addImp('iEngine', this.impEngine, 3);
     addImp('iSize', this.impSize, 1);
+    addImp('iShape', this.impShape, 1);
+    addImp('iDrive', this.impDrive, 1);
     addImp('iFade', this.impFade, 1);
     addImp('iSeed', this.impSeed, 1);
+    addImp('iSolid', this.impSolid, 1);
 
     this.impMat = new THREE.ShaderMaterial({
       vertexShader: IMPOSTOR_VERT,
       fragmentShader: IMPOSTOR_FRAG,
       uniforms: {
         uTime: { value: 0 },
-        // Distant hulls are lit, not emissive: a dim bone value that the team
-        // tint pushes around, so the mote still reads as a metal object.
-        uHull: { value: new THREE.Color().copy(HULL.base).multiplyScalar(0.45) },
+        // Distant hulls are LIT, not emissive: a bone value the key light and
+        // the team band push around, so the impostor still reads as a metal
+        // object rather than a glowing dot.
+        uHull: { value: new THREE.Color().copy(HULL.base).multiplyScalar(0.5) },
+        uSunView: { value: new THREE.Vector3(0, 0, 1) },
       },
       transparent: true,
       depthWrite: false,
       depthTest: true,
-      blending: THREE.AdditiveBlending,
+      // Premultiplied alpha rather than additive: an additive quad can only ADD
+      // light, so a distant hull could never be the dark tapered wedge the
+      // reference frames show. Premultiplied lets the body occlude the nebula
+      // while the drive still adds on top of it.
+      blending: THREE.NormalBlending,
+      premultipliedAlpha: true,
       toneMapped: true,
     });
 
@@ -367,6 +679,52 @@ export class FleetRenderer implements RenderSystem {
     this.impMesh.renderOrder = 2;
     this.impMesh.visible = false;
     this.scene.add(this.impMesh);
+  }
+
+  // -------------------------------------------------------------------------
+  // Paint tables
+  // -------------------------------------------------------------------------
+
+  /**
+   * Bake the close-up and fleet-range paint for every (team, class) pair.
+   *
+   * Fleet-range paint is derived by expanding chroma about the colour's own
+   * luminance (a linear-space saturation boost that never shifts hue), then
+   * applying the per-size value ladder. Trim additionally converges onto the
+   * primary by hull size, so a capital ends up wearing one broad band and a
+   * fighter keeps its dark two-tone.
+   *
+   * Runs once at construction — the frame loop only lerps.
+   */
+  private buildPaintTables(): void {
+    const c = new THREE.Color();
+    for (let t = 0; t < TEAM_COUNT; t++) {
+      const pal = PALETTES[t as Team];
+      for (let cl = 0; cl < SHIP_CLASS_COUNT; cl++) {
+        const size = SHIP_SPECS[cl as ShipClass].size;
+        const val = PAINT_VALUE_BY_SIZE[size];
+        const conv = TRIM_CONVERGE_BY_SIZE[size];
+        const o = (t * SHIP_CLASS_COUNT + cl) * 3;
+
+        this.paintNear[o] = pal.primary.r;
+        this.paintNear[o + 1] = pal.primary.g;
+        this.paintNear[o + 2] = pal.primary.b;
+        this.trimNear[o] = pal.secondary.r;
+        this.trimNear[o + 1] = pal.secondary.g;
+        this.trimNear[o + 2] = pal.secondary.b;
+
+        chromaBoost(pal.primary, PAINT_FAR_CHROMA, PAINT_FAR_VALUE * val, c);
+        const fr = c.r, fg = c.g, fb = c.b;
+        this.paintFar[o] = fr;
+        this.paintFar[o + 1] = fg;
+        this.paintFar[o + 2] = fb;
+
+        chromaBoost(pal.secondary, TRIM_FAR_CHROMA, TRIM_FAR_VALUE * val, c);
+        this.trimFar[o] = c.r + (fr - c.r) * conv;
+        this.trimFar[o + 1] = c.g + (fg - c.g) * conv;
+        this.trimFar[o + 2] = c.b + (fb - c.b) * conv;
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -401,6 +759,30 @@ export class FleetRenderer implements RenderSystem {
 
     // Guard against a zero/negative bias collapsing every hull to an impostor.
     const bias = this.quality.lodBias > 0.05 ? this.quality.lodBias : 0.05;
+
+    // --- projection scale --------------------------------------------------
+    // Pixels per radian for this frame's lens and viewport. Everything
+    // distance-dependent below (LOD, paint boost, impostor floor) is expressed
+    // in projected pixels through this, so none of it silently mis-tunes when
+    // the camera rig changes FOV or the player resizes the window.
+    ctx.renderer.getSize(_size);
+    const pxPerRad = _size.y / (2 * Math.tan((camera.fov * Math.PI) / 360));
+    const pxScale = (pxPerRad / REF_PX_PER_RAD) * bias;
+    const kLod0 = this.clsLodK[0] * pxScale;
+    const kLod1 = this.clsLodK[1] * pxScale;
+    // Metres per pixel per metre of depth — the impostor size floors.
+    const mppd = 1 / pxPerRad;
+    const minImpLen = IMPOSTOR_MIN_LEN_PX * mppd;
+    const minImpWid = IMPOSTOR_MIN_WID_PX * mppd;
+    // Paint-boost ramp, in apparent hull RADIUS pixels (px diameter / 2).
+    const paintLo = PAINT_FAR_PX * 0.5;
+    const paintK = 1 / (PAINT_NEAR_PX * 0.5 - paintLo);
+    // Hoisted out of the impostor write so the loop does one exp() and no divide.
+    const invHazeScale = 1 / IMPOSTOR_HAZE_SCALE;
+
+    // Key light in view space for the impostor pass. One uniform write.
+    _sunView.copy(_sunWorld).transformDirection(_viewInv);
+    (this.impMat.uniforms.uSunView.value as THREE.Vector3).copy(_sunView);
 
     // --- selection lookup table -------------------------------------------
     const sel = this.selFlags;
@@ -452,12 +834,11 @@ export class FleetRenderer implements RenderSystem {
       const dz = pz - camZ;
       const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
 
-      // -- LOD selection ---------------------------------------------------
-      const lo = cls * 3;
+      // -- LOD selection, in projected pixels -------------------------------
       let lod: number;
-      if (dist < this.clsLodDist[lo] * bias) lod = 0;
-      else if (dist < this.clsLodDist[lo + 1] * bias) lod = 1;
-      else if (dist < this.clsLodDist[lo + 2] * bias) lod = 2;
+      if (dist < radius * kLod0) lod = 0;
+      else if (dist < radius * kLod1) lod = 1;
+      else if (dist < radius * this.clsImpK[cls] * pxScale) lod = 2;
       else lod = this.clsNoImpostor[cls] ? 2 : LOD_IMPOSTOR;
 
       s.lod = lod;
@@ -475,6 +856,23 @@ export class FleetRenderer implements RenderSystem {
 
       const pal = PALETTES[s.team];
 
+      // -- distance-driven paint --------------------------------------------
+      // `far` is 0 for a hero-framed hull and 1 once the ship is small enough
+      // that its paint would otherwise average into the bone hull. Critique,
+      // scale: team colour and class contrast must go UP as ships recede.
+      const pxRad = (radius * pxPerRad) / dist;
+      let far = (PAINT_NEAR_PX * 0.5 - pxRad) * paintK;
+      if (far < 0) far = 0;
+      else if (far > 1) far = 1;
+      const po = (s.team * SHIP_CLASS_COUNT + cls) * 3;
+      const pn = this.paintNear;
+      const pf = this.paintFar;
+      const tn = this.trimNear;
+      const tf = this.trimFar;
+      const primR = pn[po] + (pf[po] - pn[po]) * far;
+      const primG = pn[po + 1] + (pf[po + 1] - pn[po + 1]) * far;
+      const primB = pn[po + 2] + (pf[po + 2] - pn[po + 2]) * far;
+
       // -- impostor path ----------------------------------------------------
       if (lod === LOD_IMPOSTOR) {
         if (impCount >= impCap) continue;
@@ -485,18 +883,32 @@ export class FleetRenderer implements RenderSystem {
         this.impFwd[o3] = s.fwd.x;
         this.impFwd[o3 + 1] = s.fwd.y;
         this.impFwd[o3 + 2] = s.fwd.z;
-        this.impPrimary[o3] = pal.primary.r;
-        this.impPrimary[o3 + 1] = pal.primary.g;
-        this.impPrimary[o3 + 2] = pal.primary.b;
+        this.impPrimary[o3] = primR;
+        this.impPrimary[o3 + 1] = primG;
+        this.impPrimary[o3 + 2] = primB;
         this.impEngine[o3] = pal.engine.r;
         this.impEngine[o3 + 1] = pal.engine.g;
         this.impEngine[o3 + 2] = pal.engine.b;
-        // Never let the mote shrink below a readable angular size.
-        const minSize = dist * IMPOSTOR_MIN_ANGLE;
-        const wanted = radius * IMPOSTOR_RADIUS_SCALE;
-        this.impSize[impCount] = wanted > minSize ? wanted : minSize;
+        // Never let the silhouette shrink below a readable pixel size — on
+        // EITHER axis. Flooring only the length used to produce needles.
+        const floorLen = dist * minImpLen;
+        let halfLen = radius * IMPOSTOR_RADIUS_SCALE;
+        if (halfLen < floorLen) halfLen = floorLen;
+        const floorWid = dist * minImpWid;
+        let halfWid = halfLen / this.clsAspect[cls];
+        if (halfWid < floorWid) halfWid = floorWid;
+        this.impSize[impCount] = halfLen;
+        this.impShape[impCount] = halfLen / halfWid;
+        this.impDrive[impCount] = this.clsDrives[cls];
         this.impFade[impCount] = fade;
         this.impSeed[impCount] = s.seed;
+        // Aerial perspective: exponential blend toward the sky behind the hull,
+        // dead inside IMPOSTOR_HAZE_START so near framing stays crisp. One exp
+        // per impostor, no allocation. See the IMPOSTOR_HAZE_* block.
+        const hz = dist > IMPOSTOR_HAZE_START
+          ? (1 - Math.exp((IMPOSTOR_HAZE_START - dist) * invHazeScale)) * IMPOSTOR_HAZE_MAX
+          : 0;
+        this.impSolid[impCount] = 1 - hz;
         impCount++;
         continue;
       }
@@ -594,12 +1006,12 @@ export class FleetRenderer implements RenderSystem {
       m[mo + 15] = 1;
 
       const c3 = idx * 3;
-      b.primary[c3] = pal.primary.r;
-      b.primary[c3 + 1] = pal.primary.g;
-      b.primary[c3 + 2] = pal.primary.b;
-      b.secondary[c3] = pal.secondary.r;
-      b.secondary[c3 + 1] = pal.secondary.g;
-      b.secondary[c3 + 2] = pal.secondary.b;
+      b.primary[c3] = primR;
+      b.primary[c3 + 1] = primG;
+      b.primary[c3 + 2] = primB;
+      b.secondary[c3] = tn[po] + (tf[po] - tn[po]) * far;
+      b.secondary[c3 + 1] = tn[po + 1] + (tf[po + 1] - tn[po + 1]) * far;
+      b.secondary[c3 + 2] = tn[po + 2] + (tf[po + 2] - tn[po + 2]) * far;
       b.damage[idx] = s.damage;
       b.seed[idx] = s.seed;
       // `fade` is local visibility (1 = fully materialised) but the hull shader's
@@ -844,6 +1256,33 @@ export class FleetRenderer implements RenderSystem {
  * Uploading only `count * itemSize` elements keeps a 12-instance mothership
  * bucket from re-uploading its whole allocation every frame.
  */
+/**
+ * Expand a linear colour's chroma about its own luminance, then scale value.
+ *
+ * Hue is preserved exactly (the operation is a scale about the achromatic axis),
+ * which is what keeps a "hotter" fleet-range team colour still recognisably the
+ * same faction colour. Results are clamped to a mild over-range so the paint can
+ * catch a little bloom on a capital but never blows out to white.
+ */
+function chromaBoost(src: THREE.Color, chroma: number, value: number, out: THREE.Color): void {
+  const l = src.r * 0.2126 + src.g * 0.7152 + src.b * 0.0722;
+  // Floor each channel at a fraction of its original: without it the weak
+  // channel clips to zero and every warm colour collapses to the same orange,
+  // which would make two warm factions indistinguishable at fleet range.
+  const fr = src.r * 0.55, fg = src.g * 0.55, fb = src.b * 0.55;
+  let r = l + (src.r - l) * chroma;
+  let g = l + (src.g - l) * chroma;
+  let b = l + (src.b - l) * chroma;
+  r = (r > fr ? r : fr) * value;
+  g = (g > fg ? g : fg) * value;
+  b = (b > fb ? b : fb) * value;
+  out.setRGB(
+    r < 0 ? 0 : r > 1.4 ? 1.4 : r,
+    g < 0 ? 0 : g > 1.4 ? 1.4 : g,
+    b < 0 ? 0 : b > 1.4 ? 1.4 : b,
+  );
+}
+
 function flush(attr: THREE.InstancedBufferAttribute, count: number): void {
   attr.clearUpdateRanges();
   attr.addUpdateRange(0, count * attr.itemSize);

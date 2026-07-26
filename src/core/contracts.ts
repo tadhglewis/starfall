@@ -120,6 +120,15 @@ export interface RenderSystem {
   update(ctx: RenderContext, world: World): void;
   /** Called when quality settings change. Optional. */
   setQuality?(q: QualitySettings): void;
+  /**
+   * Receive the scene depth attachment for soft-particle depth fading.
+   *
+   * Optional: only systems that draw camera-facing billboards intersecting solid
+   * geometry need it. The integrator feeds this every frame, so implementors
+   * must tolerate `null` (below the quality preset that allocates a depth
+   * target) and tolerate the texture identity changing on resize.
+   */
+  setDepthTexture?(t: Texture | null): void;
   dispose(): void;
 }
 
@@ -166,11 +175,25 @@ export interface UiLayer {
 /** Simplex-ish 3D value noise + fbm, usable in any GLSL stage. */
 export const GLSL_NOISE = /* glsl */ `
 float sf_hash11(float p){ p = fract(p * 0.1031); p *= p + 33.33; p *= p + p; return fract(p); }
+/**
+ * Gradient hash. SIN-FREE ON PURPOSE — this is the hottest function in the
+ * renderer.
+ *
+ * Every octave of 'sf_noise' calls this eight times, and the sky, the planet and
+ * every hull run multi-octave fbm per pixel. The classic
+ * 'fract(sin(dot(p, k)) * 43758.5)' formulation therefore costs ~24 transcendental
+ * ops per octave, which measured as the dominant term in a 77 ms frame at 1440p.
+ * This is the Hoskins-style integer-ish mix: same statistical quality, all
+ * multiply-add and fract, no transcendentals.
+ *
+ * Note it also removes a real correctness hazard — 'sin()' at large coordinates
+ * loses precision badly on mobile and on some drivers, which is why sin-based
+ * hashes band or repeat far from the origin. Our coordinates reach 1e6.
+ */
 vec3 sf_hash33(vec3 p){
-  p = vec3(dot(p, vec3(127.1, 311.7, 74.7)),
-           dot(p, vec3(269.5, 183.3, 246.1)),
-           dot(p, vec3(113.5, 271.9, 124.6)));
-  return fract(sin(p) * 43758.5453123) * 2.0 - 1.0;
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx) * 2.0 - 1.0;
 }
 float sf_noise(vec3 p){
   vec3 i = floor(p); vec3 f = fract(p);

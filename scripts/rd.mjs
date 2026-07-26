@@ -1,0 +1,17 @@
+import { chromium } from 'playwright';
+const b = await chromium.launch({ args: ['--use-gl=angle','--use-angle=metal','--ignore-gpu-blocklist'] });
+const p = await b.newPage({ viewport: { width: 1600, height: 900 } });
+await p.goto((process.env.PREVIEW_URL||'http://localhost:4173')+'/?capture=1',{waitUntil:'load',timeout:60000});
+await p.waitForFunction(()=>window.__starfallReady===true,{timeout:45000});
+await p.waitForTimeout(6000);
+const m = () => p.evaluate(()=>{const c=window.__starfall.controls; return {mode:c.mode, moved:c.moved, pid:c.pointerId, gizmo:c.gizmoActive, yaw:+(window.__starfall.cam.yaw??0).toFixed(3)};});
+await p.mouse.move(800,450); await p.mouse.down({button:'right'});
+console.log('down ', JSON.stringify(await m()));
+await p.mouse.move(900,455,{steps:5});
+console.log('+100px', JSON.stringify(await m()));
+await p.mouse.move(1150,460,{steps:8});
+console.log('+350px', JSON.stringify(await m()));
+await p.mouse.up({button:'right'});
+await p.waitForTimeout(1000);
+console.log('up   ', JSON.stringify(await m()));
+await b.close();
