@@ -15,10 +15,13 @@
  * -tested against that box. For a hull whose box is 2100 x 260 x 300 m the OBB
  * encloses roughly 6% of the volume the sphere did.
  *
- * Optionally the box hit is refined by testing the ray against the actual LOD2
- * triangles, which makes picking exact through hangar mouths and between the
- * outriggers of a carrier. That refinement is only worth its cost for the few
- * hulls near the cursor, so it runs on the OBB survivors and nothing else.
+ * The box hit is then refined against the actual LOD2 TRIANGLES. A box is still
+ * a box, and these hulls are emphatically not boxes: a Mothership's box is 2.1 km
+ * long and a few hundred metres on a side, so clicking well off the tapered bow,
+ * above the spine or between a carrier's outriggers still selected it — "still
+ * like a huge box". The triangle pass is affordable precisely because the two
+ * phases before it ran: the sphere rejects almost everything, the box rejects
+ * most of the remainder, and a pick is one user gesture, not a per-frame cost.
  *
  * The screen-space fallback for tiny distant ships lives in `input/controls.ts`
  * (`pickScreen`) and is unaffected: this module answers "what solid did the ray
@@ -45,7 +48,7 @@ const PICK_PAD = 3.0;
  * Fraction of the hull radius added as pad for very small hulls, so a 19 m scout
  * stays comfortably clickable without a capital gaining hundreds of metres.
  */
-const PICK_PAD_FRAC = 0.10;
+const PICK_PAD_FRAC = 0.04;
 
 export class ShipPicker {
   /** Per-class local half-extents, xyz triples, measured from real geometry. */
@@ -200,10 +203,82 @@ export class ShipPicker {
         if (tmin > tmax) continue;
       }
 
-      if (tmin < bestT) {
-        bestT = tmin;
+      // NARROW PHASE 2: the actual triangles.
+      //
+      // The box alone is still a box, and these hulls are emphatically not
+      // boxes: a Mothership's box is 2.1 km long and a few hundred metres on a
+      // side, so clicking well off the tapered bow, above the spine or between
+      // the outriggers still selected it — reported as "still like a huge box".
+      // Having survived the box we now test the real LOD2 surface, so a click
+      // lands on the ship only where the ship actually is.
+      //
+      // This is affordable precisely BECAUSE the two phases above ran: the
+      // sphere rejects almost everything, the box rejects most of the rest, and
+      // a pick is a single user gesture, not a per-frame cost.
+      const geo = this.mesh[s.cls as number];
+      const tTri = geo ? this.rayMesh(geo, px, py, pz, vx, vy, vz, bestT) : tmin;
+      if (tTri < bestT) {
+        bestT = tTri;
         best = s.id;
       }
+    }
+    return best;
+  }
+
+  /**
+   * Ray vs. the hull's LOD2 triangle soup, in the hull's LOCAL frame.
+   *
+   * Moller-Trumbore, single-sided test disabled (hulls are closed but the ray
+   * may enter through an open hangar mouth, and a back face there is still a
+   * legitimate hit). Returns the nearest hit distance, or `limit` if none is
+   * closer than `limit`.
+   *
+   * Allocation-free: reads straight out of the geometry's typed arrays.
+   */
+  private rayMesh(
+    geo: BufferGeometry,
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    limit: number,
+  ): number {
+    const posAttr = geo.getAttribute('position');
+    if (!posAttr) return limit;
+    const pos = posAttr.array as ArrayLike<number>;
+    const index = geo.getIndex();
+    const idx = index ? (index.array as ArrayLike<number>) : null;
+    const triCount = (idx ? idx.length : posAttr.count) / 3;
+
+    let best = limit;
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idx ? idx[t * 3] * 3 : t * 9;
+      const i1 = idx ? idx[t * 3 + 1] * 3 : t * 9 + 3;
+      const i2 = idx ? idx[t * 3 + 2] * 3 : t * 9 + 6;
+
+      const ax = pos[i0], ay = pos[i0 + 1], az = pos[i0 + 2];
+      const e1x = pos[i1] - ax, e1y = pos[i1 + 1] - ay, e1z = pos[i1 + 2] - az;
+      const e2x = pos[i2] - ax, e2y = pos[i2 + 1] - ay, e2z = pos[i2 + 2] - az;
+
+      // p = d x e2
+      const pxv = dy * e2z - dz * e2y;
+      const pyv = dz * e2x - dx * e2z;
+      const pzv = dx * e2y - dy * e2x;
+      const det = e1x * pxv + e1y * pyv + e1z * pzv;
+      if (det > -1e-9 && det < 1e-9) continue; // ray parallel to the triangle
+      const inv = 1 / det;
+
+      const tx = ox - ax, ty = oy - ay, tz = oz - az;
+      const u = (tx * pxv + ty * pyv + tz * pzv) * inv;
+      if (u < 0 || u > 1) continue;
+
+      // q = t x e1
+      const qx = ty * e1z - tz * e1y;
+      const qy = tz * e1x - tx * e1z;
+      const qz = tx * e1y - ty * e1x;
+      const v = (dx * qx + dy * qy + dz * qz) * inv;
+      if (v < 0 || u + v > 1) continue;
+
+      const hit = (e2x * qx + e2y * qy + e2z * qz) * inv;
+      if (hit > 0 && hit < best) best = hit;
     }
     return best;
   }

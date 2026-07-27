@@ -157,6 +157,11 @@ const RES_MIN_RATE = 40;
 // ---------------------------------------------------------------------------
 
 /** Result of `projectToScreen`. Reused; copy anything you need to keep. */
+/** Seconds since a hit that still counts as "under fire" in the ops readout. */
+const UNDER_FIRE_WINDOW = 4;
+/** Scratch for assembling the ops line — the HUD never allocates per frame. */
+const _ops: string[] = [];
+
 export interface ScreenPoint {
   /** Pixel x within the HUD root, valid whenever `behind` is false. */
   x: number;
@@ -601,10 +606,9 @@ export class Hud implements UiLayer {
   private readonly supplyTxt: Txt;
   private readonly supplyBar: Bar;
   private readonly clockTxt: Txt;
-  private readonly strPlayerTxt: Txt;
-  private readonly strEnemyTxt: Txt;
-  private readonly strPlayerBar: Bar;
-  private readonly strEnemyBar: Bar;
+  private readonly fleetTxt: Txt;
+  private readonly opsTxt: Txt;
+  private readonly opsEl: HTMLElement;
 
   // -- selection --
   private readonly selPanel: HTMLElement;
@@ -686,8 +690,9 @@ export class Hud implements UiLayer {
   private resGainPending = 0;
   private resGainTimer = 0;
   private strengthT = 0;
-  private strPlayer = 0;
-  private strEnemy = 0;
+  private fleetStr = '';
+  private opsStr = '';
+  private opsAlert = false;
   private lossT = 0;
   private lastMotherPool = -1;
   private flash = 0;
@@ -744,10 +749,9 @@ export class Hud implements UiLayer {
     this.supplyTxt = top.supply;
     this.supplyBar = top.supplyBar;
     this.clockTxt = top.clock;
-    this.strPlayerTxt = top.strP;
-    this.strEnemyTxt = top.strE;
-    this.strPlayerBar = top.barP;
-    this.strEnemyBar = top.barE;
+    this.fleetTxt = top.fleet;
+    this.opsTxt = top.ops;
+    this.opsEl = top.opsEl;
 
     const sel = this.buildSelection(root);
     this.selPanel = sel.panel;
@@ -842,7 +846,7 @@ export class Hud implements UiLayer {
   private buildTop(root: HTMLElement): {
     res: Txt; gain: HTMLElement; gainTxt: Txt;
     supplyCell: HTMLElement; supply: Txt; supplyBar: Bar;
-    clock: Txt; strP: Txt; strE: Txt; barP: Bar; barE: Bar;
+    clock: Txt; fleet: Txt; ops: Txt; opsEl: HTMLElement;
   } {
     const inner = this.panel(root, 'sf-top cut-b');
 
@@ -864,24 +868,22 @@ export class Hud implements UiLayer {
 
     el('div', 'sf-rule', inner);
 
-    // strength (grows)
+    // FLEET COMPOSITION + OPS (grows).
+    //
+    // This slot used to be a player-vs-hostile strength bar. Two numbers whose
+    // ratio the player can do nothing about is not a command interface — it is a
+    // scoreboard, and it told you least exactly when you needed it most. The
+    // strip now carries what a commander acts on: what the fleet is MADE of, and
+    // what currently wants attention.
     const strCell = el('div', 'sf-cell grow', inner);
-    const strHead = el('div', 'sf-strength', strCell);
-    const pTag = el('div', 'sf-cap sf-tag-p', strHead);
-    pTag.textContent = 'Fleet';
-    const pNum = el('div', 'sf-cap sf-tag-p sf-num', strHead);
-    const spacer = el('div', 'sf-cap', strHead);
-    spacer.style.flex = '1 1 auto';
-    const eNum = el('div', 'sf-cap sf-tag-e sf-num', strHead);
-    const eTag = el('div', 'sf-cap sf-tag-e', strHead);
-    eTag.textContent = 'Hostile';
 
-    const strBars = el('div', 'sf-strength', strCell);
-    const bp = el('div', 'sf-bar p', strBars);
-    const barP = new Bar(bp);
-    el('div', 'tick', strBars);
-    const be = el('div', 'sf-bar e', strBars);
-    const barE = new Bar(be);
+    const fleetRow = el('div', 'sf-strength sf-fleetrow', strCell);
+    el('div', 'sf-cap', fleetRow).textContent = 'Fleet';
+    const fleetVal = el('div', 'sf-cap sf-num sf-fleetval', fleetRow);
+
+    const opsRow = el('div', 'sf-strength sf-opsrow', strCell);
+    el('div', 'sf-cap', opsRow).textContent = 'Ops';
+    const opsVal = el('div', 'sf-cap sf-num sf-opsval', opsRow);
 
     el('div', 'sf-rule', inner);
 
@@ -894,7 +896,7 @@ export class Hud implements UiLayer {
       res: new Txt(resVal), gain, gainTxt: new Txt(gain),
       supplyCell, supply: new Txt(supplyVal), supplyBar,
       clock: new Txt(clockVal),
-      strP: new Txt(pNum), strE: new Txt(eNum), barP, barE,
+      fleet: new Txt(fleetVal), ops: new Txt(opsVal), opsEl: opsVal,
     };
   }
 
@@ -1401,31 +1403,55 @@ export class Hud implements UiLayer {
 
     this.clockTxt.set(fmtClock(world.time));
 
-    // Fleet strength — O(ship pool), so it runs on its own slow cadence.
+    // Fleet composition and operational alerts. O(ship pool), so it runs on its
+    // own slow cadence rather than every frame.
     this.strengthT -= dt;
     if (this.strengthT <= 0) {
       this.strengthT = STRENGTH_PERIOD;
-      let p = 0;
-      let e = 0;
+      let strike = 0;
+      let line = 0;
+      let support = 0;
+      let underFire = 0;
+      let idleHarvest = 0;
       const ships = world.ships;
       for (let i = 0; i < ships.count; i++) {
         const s = ships.items[i];
-        if (!s.alive) continue;
+        if (!s.alive || s.team !== Team.Player) continue;
         const sp = SHIP_SPECS[s.cls];
-        const pool = sp.maxHp + sp.maxShield;
-        const health = pool > 0 ? (s.hp + s.shield) / pool : 0;
-        const v = shipValue(s.cls) * health;
-        if (s.team === Team.Player) p += v;
-        else if (s.team === Team.Enemy) e += v;
+        if (sp.harvest) {
+          support++;
+          // "Idle" means carrying nothing and not on a rock — the state that
+          // actually costs income, as opposed to merely being in transit.
+          if (s.cargo <= 0 && s.harvestPhase === 0) idleHarvest++;
+        } else if (sp.size === HullSize.Fighter || sp.size === HullSize.Corvette) {
+          strike++;
+        } else if (sp.size === HullSize.Utility) {
+          support++;
+        } else {
+          line++;
+        }
+        if (s.sinceHit < UNDER_FIRE_WINDOW) underFire++;
       }
-      this.strPlayer = p;
-      this.strEnemy = e;
+      let queued = 0;
+      for (const p of world.producers.values()) {
+        const owner = world.ship(p.shipId);
+        if (owner && owner.team === Team.Player) queued += p.queue.length;
+      }
+      this.fleetStr = `STRIKE ${strike}  LINE ${line}  SUPPORT ${support}`;
+
+      // Ops reads as a priority list: threats first, then idle capacity, then
+      // work in progress. Empty means genuinely nothing needs the player.
+      _ops.length = 0;
+      if (underFire > 0) _ops.push(`${underFire} UNDER FIRE`);
+      if (idleHarvest > 0) _ops.push(`${idleHarvest} COLLECTOR IDLE`);
+      if (queued > 0) _ops.push(`${queued} IN BUILD`);
+      this.opsStr = _ops.length > 0 ? _ops.join('   ') : 'NOMINAL';
+      this.opsAlert = underFire > 0;
     }
-    const total = Math.max(1, this.strPlayer + this.strEnemy);
-    this.strPlayerTxt.set(fmtCompact(this.strPlayer));
-    this.strEnemyTxt.set(fmtCompact(this.strEnemy));
-    this.strPlayerBar.set(this.strPlayer / total);
-    this.strEnemyBar.set(this.strEnemy / total);
+    this.fleetTxt.set(this.fleetStr);
+    this.opsTxt.set(this.opsStr);
+    const opsCls = this.opsAlert ? 'sf-cap sf-num sf-opsval is-alert' : 'sf-cap sf-num sf-opsval';
+    if (this.opsEl.className !== opsCls) this.opsEl.className = opsCls;
   }
 
   // -- selection panel ------------------------------------------------------

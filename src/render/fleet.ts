@@ -155,7 +155,27 @@ const REF_PX_PER_RAD = 1738.6;
  * fleet-range read". Switching down earlier gives the clean value block that
  * reads as a hull instead.
  */
-const LOD_PX_TRIM: [number, number, number] = [0.9, 0.85, 0.82];
+/**
+ * These were 0.9 / 0.85 / 0.82, i.e. every level switched down EARLIER than the
+ * authored distance, on the theory that a dense mesh rasterised small is
+ * aliasing rather than detail. True in the abstract, wrong in practice: it put
+ * hulls onto the flat LOD2 block while they still occupied a good chunk of the
+ * screen, so ships visibly popped down to blocky silhouettes at ordinary
+ * gameplay range — reported as "LOD too aggressive". Holding detail well past
+ * the switch is far cheaper than it looks (the fleet is instanced and the frame
+ * is fragment-bound, not vertex-bound), so the trims now push the switches OUT.
+ */
+const LOD_PX_TRIM: [number, number, number] = [2.6, 2.4, 3.2];
+
+/**
+ * Floor on the projected DIAMETER, in pixels, below which a hull may become an
+ * impostor. Small hulls were the worst case for the old policy: a 23 m
+ * interceptor crosses any radius-derived threshold almost immediately, so a wing
+ * turned into billboards while each ship still covered 20-30 px and the pop was
+ * obvious. Nothing drops to a billboard while it is still this big on screen,
+ * whatever its class.
+ */
+const IMPOSTOR_MIN_HULL_PX = 14;
 
 /**
  * Extra trim on the impostor threshold per hull-size band (multiplies
@@ -840,6 +860,17 @@ export class FleetRenderer implements RenderSystem {
       else if (dist < radius * kLod1) lod = 1;
       else if (dist < radius * this.clsImpK[cls] * pxScale) lod = 2;
       else lod = this.clsNoImpostor[cls] ? 2 : LOD_IMPOSTOR;
+
+      // Absolute pixel floor on becoming a billboard. Every threshold above is
+      // derived from the hull's own radius, which is exactly why SMALL ships
+      // were the worst case: a 23 m interceptor crosses a radius-scaled distance
+      // almost immediately, so a wing flipped to impostors while each ship still
+      // covered tens of pixels and the pop was plainly visible. Nothing becomes
+      // a billboard while it is still this big on screen, whatever its class.
+      if (lod === LOD_IMPOSTOR) {
+        const pxDiameter = 2 * radius * (pxPerRad / Math.max(dist, 1));
+        if (pxDiameter > IMPOSTOR_MIN_HULL_PX) lod = 2;
+      }
 
       s.lod = lod;
       s.visible = inside;

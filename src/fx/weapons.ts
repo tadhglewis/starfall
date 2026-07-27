@@ -172,7 +172,16 @@ interface WeaponLook {
   /**
    * Minimum angular HALF-length, radians. This is what makes a tracer a LINE.
    *
-   * CALIBRATION WARNING. These are ANGULAR floors, so they set a tracer's length
+   * KIND MUST READ AS KIND. Round 3: "the weapon system is not good in terms of
+ * type — like bullet, laser — now felt like light pillars." Every kind had a
+ * long angular floor and a slow tail, so a repeater bolt, a mass-driver slug and
+ * a torpedo all rendered as the same uniform glowing bar and only the hue
+ * differed. Kinetics are now SHORT and dense with a hard bright head and a fast
+ * tail falloff (high `tail`), so they read as rounds in flight; the ion beam
+ * keeps its long continuous form, which is what makes it read as a beam BY
+ * CONTRAST. Length is no longer the axis that separates them — behaviour is.
+ *
+ * CALIBRATION WARNING. These are ANGULAR floors, so they set a tracer's length
    * in PIXELS irrespective of range — that is the point, but it means they must
    * be judged against how big the SHIPS are on screen, not in isolation. Round 2
    * asked for "a bolt at 3 km at least 40 px long" and the floors were set to
@@ -263,22 +272,22 @@ const LOOKS: Record<WeaponKind, WeaponLook> = {
   },
   /** Repeater: the thinnest line on the field, cool white-cyan, team-leaning. */
   pulse: {
-    width: 0.34, widthAng: 0.90, streak: 0.160, minLen: 0.0180,
-    core: 1.35, tail: 1.05, gain: 0.86, warm: 0.72,
+    width: 0.34, widthAng: 0.80, streak: 0.055, minLen: 0.0058,
+    core: 1.90, tail: 2.60, gain: 0.86, warm: 0.72,
     mixR: ICE_R, mixG: ICE_G, mixB: ICE_B, sat: 1.55,
     flash: 2.4, sparks: 6, impact: 1.0,
   },
   /** Slug: the LONGEST, thinnest, hottest thing on the field — a gold lance. */
   massdriver: {
-    width: 0.60, widthAng: 1.05, streak: 0.260, minLen: 0.0285,
-    core: 1.70, tail: 0.75, gain: 0.94, warm: 0.85,
+    width: 0.60, widthAng: 0.95, streak: 0.085, minLen: 0.0092,
+    core: 2.30, tail: 2.20, gain: 0.94, warm: 0.85,
     mixR: GOLD_R, mixG: GOLD_G, mixB: GOLD_B, sat: 1.45,
     flash: 5.0, sparks: 11, impact: 1.5,
   },
   /** Flak: a stubby, fat, warm airburst slug. Short on purpose. */
   flak: {
-    width: 1.75, widthAng: 2.40, streak: 0.045, minLen: 0.0090,
-    core: 1.10, tail: 1.30, gain: 0.98, warm: 0.88,
+    width: 1.75, widthAng: 2.40, streak: 0.030, minLen: 0.0042,
+    core: 1.45, tail: 2.40, gain: 0.98, warm: 0.88,
     mixR: EMBER_R, mixG: EMBER_G, mixB: EMBER_B, sat: 1.35,
     flash: 4.4, sparks: 8, impact: 1.2,
   },
@@ -289,14 +298,14 @@ const LOOKS: Record<WeaponKind, WeaponLook> = {
     flash: 7.0, sparks: 0, impact: 0.16,
   },
   missile: {
-    width: 0.40, widthAng: 0.90, streak: 0.090, minLen: 0.0125,
-    core: 1.05, tail: 1.0, gain: 0.80, warm: 0.75,
+    width: 0.40, widthAng: 0.85, streak: 0.040, minLen: 0.0050,
+    core: 1.45, tail: 2.80, gain: 0.80, warm: 0.75,
     mixR: EMBER_R, mixG: EMBER_G, mixB: EMBER_B, sat: 1.35,
     flash: 3.2, sparks: 4, impact: 1.8,
   },
   torpedo: {
-    width: 0.62, widthAng: 1.0, streak: 0.100, minLen: 0.0140,
-    core: 1.20, tail: 0.95, gain: 0.86, warm: 0.78,
+    width: 0.62, widthAng: 0.95, streak: 0.048, minLen: 0.0060,
+    core: 1.60, tail: 2.60, gain: 0.86, warm: 0.78,
     mixR: EMBER_R, mixG: EMBER_G, mixB: EMBER_B, sat: 1.35,
     flash: 5.5, sparks: 6, impact: 2.6,
   },

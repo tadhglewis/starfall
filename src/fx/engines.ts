@@ -1503,7 +1503,12 @@ export class EngineFx implements RenderSystem {
       if (px >= TIER_LIGHT_PX) this.pushLights(s, c, time, minAngLight);
 
       // -- trail ------------------------------------------------------------
-      if (full && this.clsTrail[c] === 1) this.updateTrail(s, c, time, dt, er, eg, eb);
+      // Trails deliberately do NOT sit behind the `full` detail gate. A wake is
+      // how the player reads who is moving and which way, which matters MOST at
+      // fleet range — exactly where the detail budget was switching it off.
+      if (this.clsTrail[c] === 1 && px >= TIER_LIGHT_PX) {
+        this.updateTrail(s, c, time, dt, er, eg, eb);
+      }
       else if (this.clsTrail[c] === 0 && this.shipTrail[s.id] >= 0) {
         this.releaseTrail(this.shipTrail[s.id]);
       }
@@ -1700,7 +1705,10 @@ export class EngineFx implements RenderSystem {
 
     let slot = this.shipTrail[s.id];
 
-    if (fast < 0.22) {
+    // 0.22 of cruise was high enough that a ship at station-keeping or easing
+    // into formation left nothing, which is most of what is on screen outside a
+    // charge — reported as "missing trails".
+    if (fast < 0.06) {
       // Too slow to leave a wake: drop the history so it does not snap back
       // into existence stale when the ship accelerates again.
       if (slot >= 0) this.releaseTrail(slot);

@@ -46,6 +46,7 @@ import { Hud } from './ui/hud';
 import { BuildPanel } from './ui/build';
 import { TacticalOverlay } from './ui/tactical';
 import { BandOverlay } from './ui/bandOverlay';
+import { FleetBar } from './ui/fleetBar';
 import { SelectionVisuals } from './ui/selection';
 import { Audio } from './core/audio';
 
@@ -142,6 +143,7 @@ class Game {
   tactical!: TacticalOverlay;
   bandOverlay!: BandOverlay;
   picker!: ShipPicker;
+  fleetBar!: FleetBar;
   audio!: Audio;
   ai!: EnemyAI;
 
@@ -250,6 +252,25 @@ class Game {
       },
     });
     this.bandOverlay = new BandOverlay(uiRoot);
+
+    // Quick access to owned units. Reports intent only; the integrator owns the
+    // selection, so the bar never writes to the world.
+    this.fleetBar = new FleetBar(uiRoot, {
+      team: Team.Player,
+      onSelect: (ids, add) => {
+        const sel = this.world.selection;
+        if (!add) sel.length = 0;
+        for (const id of ids) if (sel.indexOf(id) < 0) sel.push(id);
+        bus.emit('selection', { ids: sel });
+      },
+      onFrame: (ids) => {
+        const sel = this.world.selection;
+        sel.length = 0;
+        for (const id of ids) sel.push(id);
+        bus.emit('selection', { ids: sel });
+        this.cam.frame(sel, this.world);
+      },
+    });
     this.tactical = new TacticalOverlay(uiRoot, this.world, this.stage.camera);
     // Clicking or scrubbing the corner minimap jumps the camera. The overlay
     // reports the world point; moving the camera is the integrator's job.
@@ -446,6 +467,7 @@ class Game {
 
     this.hud.update(this.world, this.stage.camera, dtRaw);
     this.build.update(this.world, this.stage.camera, dtRaw);
+    this.fleetBar.update(this.world, dtRaw);
     this.tactical.update(this.world, this.stage.camera, dtRaw);
     this.audio.update(this.stage.camera, dtRaw, this.world);
 

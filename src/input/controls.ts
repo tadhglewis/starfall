@@ -17,7 +17,7 @@
  *   RMB click            context order: enemy = attack, friendly carrier = dock,
  *                        friendly = guard, asteroid = harvest (collectors) or
  *                        move, empty = move
- *   RMB drag vertically  MOVE DISC — raises/lowers the destination off the
+ *   RMB drag vertically  MOVE DISC (only with a selection) — raises/lowers the
  *                        tactical plane. `moveGizmo` exposes the line + disc for
  *                        the UI to draw. Release commits the 3D move.
  *   MMB drag             pan            Shift+MMB / Alt+LMB   orbit
@@ -78,7 +78,7 @@ export const INPUT = {
   /** Pixels of travel before a click becomes a drag. */
   dragPixels: 5,
   /** Pixels of vertical RMB travel before the move disc engages. */
-  gizmoPixels: 7,
+  gizmoPixels: 16,
   /**
    * Pixels of HORIZONTAL right-drag travel before the gesture becomes a camera
    * orbit and the pending order is cancelled.
@@ -148,8 +148,12 @@ export interface MoveGizmo {
 const _hit = new Vector3();
 const _ndc: NdcPoint = { x: 0, y: 0 };
 
-/** Follow re-aim dead zone, as a fraction of orbit distance. See `trackFollow`. */
-const FOLLOW_DEADZONE = 0.035;
+/**
+ * Rate (1/s) at which the follow's aim point converges on the selection
+ * centroid. This is a filter on the TARGET; the rig's own spring then smooths
+ * the camera's approach to it. Two gentle stages beat one stiff one.
+ */
+const FOLLOW_SMOOTH = 3.2;
 
 /** Tap-state sentinels for the dual-purpose A/S/D keys. */
 const KEY_UP = -1;
@@ -221,10 +225,12 @@ export class Controls {
   private orderShip = -1;
   /** True while F-follow is latched; see `trackFollow`. */
   private following = false;
-  /** Last centroid the follow actually aimed at — see the dead zone in `trackFollow`. */
+  /** Filtered aim point for the follow — see `trackFollow`. */
   private followX = 0;
   private followY = 0;
   private followZ = 0;
+  /** False until the follow has seeded its filter from a real centroid. */
+  private followInit = false;
   private orderRock = -1;
 
   // -- keyboard ------------------------------------------------------------
@@ -345,7 +351,7 @@ export class Controls {
 
     this.stepTapTimers(h);
     this.driveCamera(h);
-    this.trackFollow();
+    this.trackFollow(h);
     this.updateHover();
     this.updateGizmo();
     if (this.bandActive) this.updateBandRect();
@@ -359,8 +365,12 @@ export class Controls {
    * camera, only translate it. Orbiting is deliberately NOT a cancel: swinging
    * around a fleet you are following is exactly what you want to do.
    */
-  private trackFollow(): void {
+  private trackFollow(dt: number): void {
     if (!this.following) return;
+    // Never re-aim while the player has a hand on the camera. Feeding the focus
+    // spring a new target on the same frames the drag is moving it is what made
+    // following feel like it was fighting the mouse.
+    if (this.mode === 'orbit' || this.mode === 'pan' || this.cam.dragging) return;
     const sel = this.world.selection;
     if (sel.length === 0) {
       this.following = false;
@@ -386,25 +396,34 @@ export class Controls {
     y /= n;
     z /= n;
 
-    // DEAD ZONE. Re-targeting every frame made the follow jitter: the fleet's
-    // centroid moves a little each tick (ships jockeying inside a formation,
-    // one hull dying and shifting the average), and feeding a new target into
-    // the focus spring 60 times a second means it is always accelerating toward
-    // a point that has already moved. The result reads as a camera that never
-    // quite settles.
+    // Re-aim EVERY frame, and let the focus spring do the smoothing.
     //
-    // Only re-aim once the centroid has drifted a meaningful fraction of the
-    // orbit distance, which is also what makes the follow scale: at 200 m out a
-    // 4 m drift matters, at 20 km it does not.
-    const dead = this.cam.distance * FOLLOW_DEADZONE;
-    const dx = x - this.followX;
-    const dy = y - this.followY;
-    const dz = z - this.followZ;
-    if (dx * dx + dy * dy + dz * dz < dead * dead) return;
-    this.followX = x;
-    this.followY = y;
-    this.followZ = z;
-    this.cam.moveTo(x, y, z);
+    // The previous attempt used a dead zone — hold still until the centroid has
+    // drifted a few percent of the orbit distance, then re-aim. That is itself
+    // the stutter the player then reported: the camera sits, the threshold trips,
+    // it lurches, it sits again. A dead zone is the right tool for suppressing
+    // jitter in a value you display, and the wrong one for a target you are
+    // already smoothing, because it quantises a continuous motion into steps.
+    //
+    // The rig's focus axis is a critically damped spring, so feeding it a target
+    // that moves smoothly produces motion that is smooth by construction and
+    // cannot overshoot. The genuine glitch was the drag conflict handled above,
+    // where follow and the mouse wrote the same target on the same frame.
+    //
+    // The centroid is also low-pass filtered here so one hull dying — which
+    // steps the average discontinuously — eases in rather than snapping.
+    if (!this.followInit) {
+      this.followInit = true;
+      this.followX = x;
+      this.followY = y;
+      this.followZ = z;
+    } else {
+      const k = 1 - Math.exp(-FOLLOW_SMOOTH * dt);
+      this.followX += (x - this.followX) * k;
+      this.followY += (y - this.followY) * k;
+      this.followZ += (z - this.followZ) * k;
+    }
+    this.cam.moveTo(this.followX, this.followY, this.followZ);
   }
 
   /**
@@ -413,6 +432,7 @@ export class Controls {
    */
   stopFollow(): void {
     this.following = false;
+    this.followInit = false;
   }
 
   /** Promote held command keys into pan keys once they pass the tap window. */
@@ -626,11 +646,26 @@ export class Controls {
           this.mode = 'orbit';
           this.cam.setDragging(true);
           this.cam.orbitByPixels(dx, dy);
-        } else if (this.orderShip < 0 && ty * ty > thresh) {
-          // Vertical over empty space arms the move disc. Over a hull it does
-          // nothing: the player is clicking a target, not dialling an altitude.
+        } else if (
+          this.orderShip < 0
+          && this.world.selection.length > 0
+          && ty * ty > thresh
+        ) {
+          // Vertical over empty space arms the move disc — but ONLY with ships
+          // selected. The disc dials the altitude of a move order, so with an
+          // empty selection it is dialling nothing, and arming it there meant
+          // any stray vertical right-drag became a "raise" gesture that ate the
+          // drag and left the camera stuck. That is the reported "mis-click felt
+          // like I cannot pan, it always defaults to raise".
           this.gizmoActive = true;
           this.cam.setDragging(true);
+        } else if (ty * ty > orbitThresh) {
+          // Nothing to raise: fall through to orbiting on the vertical axis too,
+          // so a right-drag always does SOMETHING with the camera rather than
+          // silently swallowing the gesture.
+          this.mode = 'orbit';
+          this.cam.setDragging(true);
+          this.cam.orbitByPixels(dx, dy);
         }
       }
     }
@@ -948,6 +983,13 @@ export class Controls {
 
   /** As {@link assignSelection}, but also drops the Tab subgroup cycle state. */
   private setSelection(src: number[] | null): void {
+    // Changing the selection cancels follow. Otherwise clicking a ship while
+    // following silently re-aimed the camera at the new selection and flew it
+    // in — "clicking on mothership will zoom into it". Follow is a mode the
+    // player enters with F, and picking a different unit is not a request to
+    // fly there.
+    this.following = false;
+    this.followInit = false;
     this.tabIndex = -1;
     this.tabBase.length = 0;
     this.tabClasses.length = 0;
@@ -1276,6 +1318,7 @@ export class Controls {
           // the verb means in any RTS.
           this.cam.frame(sel, this.world);
           this.following = true;
+          this.followInit = false;
         }
         return;
 

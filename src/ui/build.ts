@@ -702,6 +702,10 @@ export class BuildPanel implements UiLayer {
   private lastLeadEta = -1;
 
   private acc = 0;
+  /** True while the panel is expanded. See refreshCollapse. */
+  private isOpen = true;
+  /** True once the player has pinned the panel open by clicking the tab. */
+  private pinnedOpen = false;
   private disposers: Array<() => void> = [];
 
   constructor(
@@ -738,6 +742,34 @@ export class BuildPanel implements UiLayer {
     this.panel.style.setProperty('--sf-font', UI.font);
     this.panel.style.setProperty('--sf-mono', UI.mono);
     this.body = el('div', 'sf-in sf-build-in', this.panel);
+
+    // Collapsed tab. Always present; CSS shows it only in the collapsed state,
+    // so toggling costs one class change and never touches layout otherwise.
+    const tab = el('button', 'sf-build-tab', this.panel) as HTMLButtonElement;
+    tab.type = 'button';
+    tab.title = 'Production (select a carrier or mothership, or click to pin)';
+    tab.innerHTML = '<span class="sf-build-tab-glyph">&#9635;</span>'
+      + '<span class="sf-build-tab-label">PROD</span>';
+    const onTab = (): void => {
+      this.pinnedOpen = true;
+      this.isOpen = true;
+      this.panel.classList.remove('is-collapsed');
+    };
+    tab.addEventListener('click', onTab);
+    this.disposers.push(() => tab.removeEventListener('click', onTab));
+
+    // Close control, only meaningful while pinned open with nothing selected.
+    const close = el('button', 'sf-build-close', this.panel) as HTMLButtonElement;
+    close.type = 'button';
+    close.title = 'Collapse production panel';
+    close.textContent = '–';
+    const onClose = (): void => {
+      this.pinnedOpen = false;
+      this.isOpen = false;
+      this.panel.classList.add('is-collapsed');
+    };
+    close.addEventListener('click', onClose);
+    this.disposers.push(() => close.removeEventListener('click', onClose));
 
     const head = el('div', 'sf-build-head', this.body);
     const title = el('div', 'sf-build-title', head);
@@ -1150,6 +1182,8 @@ export class BuildPanel implements UiLayer {
     if (this.acc < 1 / REFRESH_HZ) return;
     this.acc = 0;
 
+    this.refreshCollapse(world);
+
     this.refreshEconomy(world);
     this.refreshProducer(world);
     this.refreshGrid(world);
@@ -1168,6 +1202,30 @@ export class BuildPanel implements UiLayer {
   // -------------------------------------------------------------------------
   // Refresh passes
   // -------------------------------------------------------------------------
+
+  /**
+   * Collapse the panel to a tab unless the player is actually looking at a
+   * production hull.
+   *
+   * The panel is large and bottom-left anchored, so leaving it open permanently
+   * costs a serious slice of the play area (and used to swallow right-clicks) to
+   * show controls that are irrelevant while a wing of interceptors is selected.
+   * It expands when a hull that owns a build queue is in the selection, and
+   * otherwise sits as a labelled tab that can be clicked to pin it open.
+   *
+   * The pin is sticky: once the player opens it by hand it stays open until they
+   * close it again, so this never fights someone who wants it visible.
+   */
+  private refreshCollapse(world: World): void {
+    let hasProducer = false;
+    for (const id of world.selection) {
+      if (world.producers.has(id)) { hasProducer = true; break; }
+    }
+    const open = hasProducer || this.pinnedOpen;
+    if (open === this.isOpen) return;
+    this.isOpen = open;
+    this.panel.classList.toggle('is-collapsed', !open);
+  }
 
   /**
    * Pick the producer whose queue the panel drives: the first selected hull that

@@ -812,3 +812,69 @@
   width: 176px;
   height: 176px;
 }
+
+/* ---------------------------------------------------------------------------
+   COLLAPSED PRODUCTION PANEL
+   ---------------------------------------------------------------------------
+   The panel is only relevant while a hull that owns a build queue is selected.
+   Kept open permanently it costs a large slice of the play area to show controls
+   the player cannot use, so it collapses to a labelled tab and expands the
+   moment a producer enters the selection (or the player pins it).
+--------------------------------------------------------------------------- */
+
+.sf-build-tab,
+.sf-build-close {
+  font-family: var(--sf-font);
+  color: var(--sf-text, #cfe4f5);
+  background: rgba(8, 14, 22, 0.82);
+  border: 1px solid var(--sf-line);
+  cursor: pointer;
+  padding: 0;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.sf-build-tab:hover,
+.sf-build-close:hover {
+  background: rgba(18, 34, 50, 0.92);
+  border-color: var(--sf-line-bright);
+  color: #fff;
+}
+
+/* --- collapsed tab --- */
+.sf-build-tab {
+  display: none;
+  width: 46px;
+  height: 92px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%);
+  box-shadow: inset 2px 0 0 var(--sf-accent, #5fd0ff);
+}
+
+.sf-build-tab-glyph { font-size: 1.15rem; line-height: 1; color: var(--sf-accent, #5fd0ff); }
+
+.sf-build-tab-label {
+  font-size: 0.62rem;
+  letter-spacing: 0.18em;
+  opacity: 0.8;
+}
+
+/* --- close affordance, only while expanded --- */
+.sf-build-close {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  line-height: 16px;
+  font-size: 0.95rem;
+  z-index: 2;
+}
+
+/* --- state switch --- */
+.sf-build.is-collapsed { width: auto; }
+.sf-build.is-collapsed > .sf-build-in,
+.sf-build.is-collapsed > .sf-build-close { display: none; }
+.sf-build.is-collapsed > .sf-build-tab { display: flex; }

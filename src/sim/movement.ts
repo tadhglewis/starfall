@@ -812,8 +812,13 @@ export function stepMovement(world: World, dt: number): void {
       const aLat = _acc.dot(_lvlRight);
       bankTarget = clamp((aLat / sp.accel) * BANK_GAIN[model], -1, 1) * sp.bankMax;
       if (model === FlightModel.Agile && idling && !_hasFace) {
-        // Idle fighters drift through a slow barrel roll instead of sitting rigid.
-        bankTarget = Math.sin(world.time * 0.45 + s.seed * TAU) * sp.bankMax * 0.6;
+        // A whisper of roll so a parked wing is not perfectly rigid.
+        //
+        // This was 0.6 of bankMax, which on an interceptor (bankMax 1.3 rad) is
+        // a continuous +-45 degree roll: a holding wing visibly rotated back and
+        // forth and read as ships spinning in place rather than station-keeping.
+        // At 0.09 and half the rate it is life, not motion.
+        bankTarget = Math.sin(world.time * 0.22 + s.seed * TAU) * sp.bankMax * 0.09;
       }
       rotateToward(s.fwd, _face, sp.turnRate * TURN_SCALE[model] * dt);
     }

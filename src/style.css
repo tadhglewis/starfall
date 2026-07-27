@@ -1505,3 +1505,132 @@ body {
     animation: none;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   TOP STRIP — fleet composition and operational alerts.
+   Replaces the old player-vs-hostile strength bar: two numbers whose ratio the
+   player cannot act on is a scoreboard, not a command interface.
+--------------------------------------------------------------------------- */
+
+.sf-fleetrow,
+.sf-opsrow {
+  display: flex;
+  align-items: baseline;
+  gap: 0.7em;
+  white-space: nowrap;
+}
+
+.sf-fleetval {
+  color: var(--ui-text, #cfe4f5);
+  letter-spacing: 0.14em;
+}
+
+.sf-opsval {
+  color: var(--ui-dim, #7d95ab);
+  letter-spacing: 0.14em;
+}
+
+/* Anything genuinely demanding attention turns the whole line hostile. */
+.sf-opsval.is-alert {
+  color: var(--ui-bad, #ff6b5a);
+  animation: sf-ops-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes sf-ops-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.62; }
+}
+
+/* ---------------------------------------------------------------------------
+   FLEET BAR — quick access to owned units.
+   Left edge, above the production panel's corner. Chips are the primary way to
+   reach a unit without hunting for it in 40 km of void.
+--------------------------------------------------------------------------- */
+
+.sf-fleetbar {
+  position: absolute;
+  left: var(--sf-inset, 16px);
+  top: calc(var(--sf-topbar, 62px) + var(--sf-inset, 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  pointer-events: auto;
+  z-index: 32;
+  max-height: 44vh;
+}
+
+.sf-fleetbar-head {
+  font-family: var(--ui-font, 'Rajdhani', system-ui, sans-serif);
+  font-size: 0.62rem;
+  letter-spacing: 0.28em;
+  color: var(--ui-dim, #7d95ab);
+  padding-left: 2px;
+  margin-bottom: 1px;
+}
+
+.sf-fleetbar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.sf-chip {
+  position: relative;
+  display: grid;
+  grid-template-columns: 3.2em 1.9em;
+  grid-template-rows: auto 2px;
+  align-items: center;
+  gap: 0 6px;
+  width: 8.4em;
+  padding: 3px 7px 4px;
+  font-family: var(--ui-font, 'Rajdhani', system-ui, sans-serif);
+  background: rgba(8, 14, 22, 0.74);
+  border: 1px solid var(--ui-line, rgba(130, 190, 235, 0.24));
+  border-left: 2px solid var(--ui-accent, #5fd0ff);
+  color: var(--ui-text, #cfe4f5);
+  cursor: pointer;
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%);
+  transition: background 110ms ease, border-color 110ms ease, transform 90ms ease;
+}
+
+.sf-chip:hover {
+  background: rgba(20, 38, 56, 0.92);
+  border-color: var(--ui-line-bright, rgba(150, 215, 255, 0.65));
+  transform: translateX(2px);
+}
+
+.sf-chip-tag {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.13em;
+}
+
+.sf-chip-count {
+  font-family: var(--ui-mono, ui-monospace, monospace);
+  font-size: 0.74rem;
+  text-align: right;
+  color: var(--ui-text, #cfe4f5);
+}
+
+.sf-chip-bar {
+  grid-column: 1 / -1;
+  display: block;
+  height: 2px;
+  background: rgba(120, 170, 210, 0.18);
+}
+
+.sf-chip-bar > i {
+  display: block;
+  height: 100%;
+  width: 100%;
+  background: var(--ui-good, #57e0a0);
+  transition: width 220ms ease;
+}
+
+/* The idle chip is a standing request for orders, so it reads as one. */
+.sf-chip.is-alert {
+  border-left-color: var(--ui-warn, #ffc65c);
+  color: var(--ui-warn, #ffc65c);
+}

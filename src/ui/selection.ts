@@ -67,6 +67,12 @@ const PING_COOLDOWN = 1.0;
 /** Seconds the bracket highlight pulse lasts after the selection changes. */
 const FLASH_LIFE = 0.34;
 
+/**
+ * Smallest hull radius, in metres, that earns a drop line to the tactical plane.
+ * Frigate-and-up only; a wing of fighters would otherwise scribble the frame.
+ */
+const DROPLINE_MIN_RADIUS = 50;
+
 /** Attack-order ribbon colour (hostile amber-red), linear RGB. */
 const ATTACK_RGB = new THREE.Color(0xff6b4a).convertSRGBToLinear();
 
@@ -126,6 +132,10 @@ function buildBracketGeometry(armFrac: number, thickPx: number): THREE.Instanced
     idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
   };
 
+  const dim: number[] = [];
+  /** Push `n` copies of a brightness weight, one per vertex the quad emitted. */
+  const weight = (v: number): void => { dim.push(v, v, v, v); };
+
   for (let c = 0; c < 4; c++) {
     const sx = c & 1 ? 1 : -1;
     const sy = c & 2 ? 1 : -1;
@@ -133,13 +143,50 @@ function buildBracketGeometry(armFrac: number, thickPx: number): THREE.Instanced
     const iy = sy - sy * armFrac; // inboard end of the vertical arm
     // Horizontal arm — thickness runs inward along y.
     quad(sx, sy, 0, 0, ix, sy, 0, 0, ix, sy, 0, -sy * thickPx, sx, sy, 0, -sy * thickPx);
+    weight(1);
     // Vertical arm — thickness runs inward along x.
     quad(sx, sy, 0, 0, sx, iy, 0, 0, sx, iy, -sx * thickPx, 0, sx, sy, -sx * thickPx, 0);
+    weight(1);
+  }
+
+  // ---- what ties the four corners into ONE shape --------------------------
+  //
+  // Corner arms alone read as four unrelated ticks floating near a ship, which
+  // at fleet zoom is indistinguishable from debris — the reported "the select
+  // outline is not good". Two additions fix it without adding visual noise:
+  //
+  //   1. A faint full-perimeter hairline. The eye completes the rectangle from
+  //      the bright corners, and the dim edge gives it something to complete
+  //      ALONG, so the reticle reads as one object at any size.
+  //   2. A short bright tick at the middle of each edge, which is what makes a
+  //      targeting reticle look aimed rather than merely drawn.
+  const HAIRLINE = 0.16;   // brightness of the connecting edge
+  const TICK = 0.30;       // half-length of a mid-edge tick, in box space
+  const hair = Math.max(1, thickPx * 0.5);
+
+  for (let e = 0; e < 4; e++) {
+    // e: 0 = bottom, 1 = top, 2 = left, 3 = right.
+    const horizontal = e < 2;
+    const s = e & 1 ? 1 : -1;
+    if (horizontal) {
+      // Perimeter hairline along the full edge.
+      quad(-1, s, 0, 0, 1, s, 0, 0, 1, s, 0, -s * hair, -1, s, 0, -s * hair);
+      weight(HAIRLINE);
+      // Centre tick, drawn inboard so it points at the hull.
+      quad(-TICK, s, 0, 0, TICK, s, 0, 0, TICK, s, 0, -s * thickPx, -TICK, s, 0, -s * thickPx);
+      weight(0.85);
+    } else {
+      quad(s, -1, 0, 0, s, 1, 0, 0, s, 1, -s * hair, 0, s, -1, -s * hair, 0);
+      weight(HAIRLINE);
+      quad(s, -TICK, 0, 0, s, TICK, 0, 0, s, TICK, -s * thickPx, 0, s, -TICK, -s * thickPx, 0);
+      weight(0.85);
+    }
   }
 
   const g = new THREE.InstancedBufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('aPx', new THREE.Float32BufferAttribute(px, 2));
+  g.setAttribute('aDim', new THREE.Float32BufferAttribute(dim, 1));
   g.setIndex(idx);
   return g;
 }
@@ -333,7 +380,7 @@ export class SelectionVisuals implements RenderSystem {
     const hairline = quality.preset >= 2 ? 1.6 : 2.0;
 
     // ---- brackets --------------------------------------------------------
-    this.brGeo = buildBracketGeometry(0.42, hairline * 1.35);
+    this.brGeo = buildBracketGeometry(0.34, hairline * 2.1);
     this.brAttrs.push(addInstanceAttr(this.brGeo, 'aCenter', this.brCenter, 3));
     this.brAttrs.push(addInstanceAttr(this.brGeo, 'aRadius', this.brRadius, 1));
     this.brAttrs.push(addInstanceAttr(this.brGeo, 'aColor', this.brColor, 3));
@@ -342,14 +389,15 @@ export class SelectionVisuals implements RenderSystem {
       uniforms: {
         uViewport: { value: new THREE.Vector2(1920, 1080) },
         uProjScale: { value: 1000 },
-        uMinPx: { value: 13 },
+        uMinPx: { value: 9 },
         uMaxPx: { value: 460 },
-        uPad: { value: 1.42 },
+        uPad: { value: 1.30 },
         uOpacity: { value: 1.0 },
       },
       vertexShader: /* glsl */ `
         ${GLSL_SCREEN}
         attribute vec2 aPx;
+        attribute float aDim;
         attribute vec3 aCenter;
         attribute float aRadius;
         attribute vec3 aColor;
@@ -357,9 +405,11 @@ export class SelectionVisuals implements RenderSystem {
         uniform float uMinPx, uMaxPx, uPad;
         varying vec3 vColor;
         varying float vFlash;
+        varying float vDim;
         void main(){
           vColor = aColor;
           vFlash = aFlash;
+          vDim = aDim;
           vec4 vpos = modelViewMatrix * vec4(aCenter, 1.0);
           float rPx = clamp(aRadius * sf_pxPerUnit(vpos.z) * uPad, uMinPx, uMaxPx);
           // The flash pulse pushes the brackets outward a few pixels on grab.
@@ -374,9 +424,14 @@ export class SelectionVisuals implements RenderSystem {
         uniform float uOpacity;
         varying vec3 vColor;
         varying float vFlash;
+        varying float vDim;
         void main(){
           float boost = 1.0 + vFlash * 2.2;
-          gl_FragColor = vec4(vColor * boost, uOpacity * (0.72 + 0.28 * vFlash));
+          // vDim carries the per-stroke weight from the geometry: 1 for the
+          // corner arms, 0.85 for the mid-edge ticks, 0.16 for the connecting
+          // hairline. Additive blending means this is the only control over how
+          // strongly each stroke reads.
+          gl_FragColor = vec4(vColor * boost * vDim, uOpacity * vDim * (0.72 + 0.28 * vFlash));
         }
       `,
       transparent: true,
@@ -735,8 +790,14 @@ export class SelectionVisuals implements RenderSystem {
       this.brFlash[nBr] = flashCurve;
       nBr++;
 
-      // drop line to the reference plane
-      if (drawDrops && nDl < MAX_LINES) {
+      // Drop line to the reference plane.
+      //
+      // Only for hulls big enough to be worth locating in three dimensions. A
+      // 14-ship selection of fighters previously drew 14 vertical threads that
+      // read as loose cyan scratches across the frame with no discernible owner
+      // — the drop line answers "where is that thing really", which is a
+      // question you ask about a capital, not about one interceptor in a wing.
+      if (drawDrops && spec.radius >= DROPLINE_MIN_RADIUS && nDl < MAX_LINES) {
         const d3 = nDl * 3;
         this.dlTop[d3] = s.pos.x;
         this.dlTop[d3 + 1] = s.pos.y;
@@ -747,7 +808,7 @@ export class SelectionVisuals implements RenderSystem {
         this.dlColor[d3] = cr;
         this.dlColor[d3 + 1] = cg;
         this.dlColor[d3 + 2] = cb;
-        this.dlAlpha[nDl] = 0.34;
+        this.dlAlpha[nDl] = 0.72;
         this.dlDash[nDl] = camDist * 0.010;
         nDl++;
       }
@@ -772,10 +833,50 @@ export class SelectionVisuals implements RenderSystem {
             this.olColor[o3] = ATTACK_RGB.r;
             this.olColor[o3 + 1] = ATTACK_RGB.g;
             this.olColor[o3 + 2] = ATTACK_RGB.b;
-            this.olSpeed[nOl] = 1.5;
+            this.olSpeed[nOl] = 1.5;  // attack ribbons flow fastest
             nOl++;
           }
           kind = 2;
+        }
+      } else if (o.kind === 'harvest') {
+        // HARVEST ROUTE. A collector's order carries no destination of its own —
+        // the economy drives it through a rock/haul cycle — so selecting one
+        // previously showed nothing at all and the player had no way to see
+        // where their income was going. Draw the leg it is currently flying:
+        // outbound to the rock, or homebound to the dropoff.
+        const outbound = s.harvestPhase !== 3;
+        let tx = 0;
+        let ty = 0;
+        let tz = 0;
+        let have = false;
+        if (outbound) {
+          const rock = o.rock !== undefined ? world.asteroids.get(o.rock) : undefined;
+          if (rock) { tx = rock.pos.x; ty = rock.pos.y; tz = rock.pos.z; have = true; }
+        } else {
+          const home = world.ship(world.nearestDropoff(s.pos.x, s.pos.y, s.pos.z, s.team));
+          if (home) { tx = home.pos.x; ty = home.pos.y; tz = home.pos.z; have = true; }
+        }
+        if (have) {
+          dx = tx; dy = ty; dz = tz;
+          hasDest = true;
+          kind = 1;
+          if (nOl < MAX_ORDERS) {
+            const o3 = nOl * 3;
+            this.olFrom[o3] = s.pos.x;
+            this.olFrom[o3 + 1] = s.pos.y;
+            this.olFrom[o3 + 2] = s.pos.z;
+            this.olTo[o3] = tx;
+            this.olTo[o3 + 1] = ty;
+            this.olTo[o3 + 2] = tz;
+            // Outbound runs in the team colour; the loaded haul home is green,
+            // so a glance at the field says how much income is actually inbound.
+            const g = outbound ? 0 : 1;
+            this.olColor[o3] = outbound ? cr * 0.7 : 0.34;
+            this.olColor[o3 + 1] = outbound ? cg * 0.7 : 0.88 * g + cg * (1 - g);
+            this.olColor[o3 + 2] = outbound ? cb * 0.7 : 0.62;
+            this.olSpeed[nOl] = outbound ? 0.7 : 1.1;
+            nOl++;
+          }
         }
       } else if ((o.kind === 'move' || o.kind === 'attackMove' || o.kind === 'formUp')
         && o.x !== undefined && o.y !== undefined && o.z !== undefined) {
@@ -790,11 +891,15 @@ export class SelectionVisuals implements RenderSystem {
           this.olTo[o3] = dx;
           this.olTo[o3 + 1] = dy;
           this.olTo[o3 + 2] = dz;
-          const em = kind === 3 ? 0.85 : 0.55;
+          const em = kind === 3 ? 1.5 : 1.15;
           this.olColor[o3] = kind === 3 ? ATTACK_RGB.r * em : cr * em;
           this.olColor[o3 + 1] = kind === 3 ? ATTACK_RGB.g * em : cg * em;
           this.olColor[o3 + 2] = kind === 3 ? ATTACK_RGB.b * em : cb * em;
           this.olSpeed[nOl] = 0.85;
+          // Overlays are instruction, not decoration: they must survive a bright
+          // planet behind them. Ribbon, drop line and marker strengths were all
+          // authored against the near-black sky of round 1 and were washed out
+          // the moment the backdrop gained real luminance.
           nOl++;
         }
       }
@@ -850,11 +955,11 @@ export class SelectionVisuals implements RenderSystem {
             this.rgCenter[r3 + 1] = dy;
             this.rgCenter[r3 + 2] = dz;
             this.rgRadius[nRg] = destRadius;
-            const em = kind === 3 ? 1.0 : 0.9;
+            const em = kind === 3 ? 1.6 : 1.4;
             this.rgColor[r3] = kind === 3 ? ATTACK_RGB.r : cr;
             this.rgColor[r3 + 1] = kind === 3 ? ATTACK_RGB.g : cg;
             this.rgColor[r3 + 2] = kind === 3 ? ATTACK_RGB.b : cb;
-            this.rgAlpha[nRg] = 0.55 * em;
+            this.rgAlpha[nRg] = 0.85 * em;
             nRg++;
           }
           if (drawDrops && nDl < MAX_LINES) {
@@ -868,7 +973,7 @@ export class SelectionVisuals implements RenderSystem {
             this.dlColor[d3] = cr;
             this.dlColor[d3 + 1] = cg;
             this.dlColor[d3 + 2] = cb;
-            this.dlAlpha[nDl] = 0.24;
+            this.dlAlpha[nDl] = 0.62;
             this.dlDash[nDl] = camDist * 0.010;
             nDl++;
           }
