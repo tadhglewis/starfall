@@ -265,6 +265,13 @@ export const INSTANCE_ATTRS = [
   'aSeed',
   'aFade',
   'aSelected',
+  /**
+   * Hull radius in metres. Constant for every instance in a bucket, but it has
+   * to reach the shader somehow and the fleet shares ONE material across all
+   * classes, so a uniform cannot carry it. Written once at bucket construction
+   * and never touched again.
+   */
+  'aHullR',
 ] as const;
 
 export type TeamColorSource = (team: Team) => { primary: number[]; secondary: number[] };

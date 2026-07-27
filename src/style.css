@@ -56,8 +56,11 @@
   --ui-bg-solid: #070c14;
   --ui-line: rgba(130, 190, 235, 0.28);
   --ui-line-bright: rgba(150, 215, 255, 0.65);
-  --ui-text: #cfe4f5;
-  --ui-dim: #7d95ab;
+  --ui-text: #dcecfa;
+  /* Was #7d95ab. Every caption, every event-log line and every disabled label
+     in the HUD is this colour, and at 4.0:1 against the panel fill it was the
+     single biggest reason the interface read as washed-out. */
+  --ui-dim: #97b0c6;
   --ui-good: #57e0a0;
   --ui-warn: #ffc65c;
   --ui-bad: #ff6b5a;
@@ -361,13 +364,30 @@ body {
    5. Panel primitive
    --------------------------------------------------------------------------- */
 
+/* The whole HUD reads as one flat grey chip otherwise: every panel was an even
+   1 px `--ui-line` border around an even fill, so nothing had a direction of
+   light and nothing sat above anything else. Three cheap additions fix that for
+   every panel at once, because they all go through this primitive:
+
+     1. the border is a GRADIENT, bright along the top edge and falling to
+        almost nothing at the bottom, which is what reads as a bevel;
+     2. a drop-shadow lifts the panel off the scene (`filter`, not `box-shadow`
+        — a clip-path chamfer would cut a box-shadow off);
+     3. `.sf-in::before` lays an inner top highlight and a floor vignette over
+        the fill, so the panel has depth rather than being a single value. */
 .sf-panel {
   position: relative;
   padding: var(--hair);
-  background: var(--ui-line);
+  background: linear-gradient(
+    172deg,
+    var(--ui-line-bright) 0%,
+    var(--ui-line) 26%,
+    rgba(130, 190, 235, 0.16) 100%
+  );
   pointer-events: auto;
   -webkit-backdrop-filter: var(--panel-blur);
   backdrop-filter: var(--panel-blur);
+  filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.55));
   /* Default chamfer: top-right + bottom-left. */
   clip-path: polygon(
     0 0,
@@ -384,6 +404,21 @@ body {
   height: 100%;
   background: var(--panel-fill);
   clip-path: inherit;
+}
+
+/* Interior lighting. `z-index: -1` puts it above the panel fill and BELOW the
+   in-flow content: a positioned pseudo at z-index 0 paints with the positioned
+   descendants, i.e. over the text. `.sf-in` already establishes a stacking
+   context through its clip-path, so the negative index cannot escape it. */
+.sf-panel > .sf-in::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  background:
+    linear-gradient(180deg, rgba(150, 215, 255, 0.10) 0%, rgba(150, 215, 255, 0) 34%),
+    linear-gradient(0deg, rgba(0, 0, 0, 0.30) 0%, rgba(0, 0, 0, 0) 42%);
 }
 
 /* Chamfer variants so each panel points at the screen edge it is docked to. */

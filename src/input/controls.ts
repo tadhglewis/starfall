@@ -23,10 +23,14 @@
  *   MMB drag             pan            Shift+MMB / Alt+LMB   orbit
  *   RMB drag horizontally orbit (the order is cancelled)
  *   Wheel                multiplicative zoom
+ *   SPACE HELD + drag    CAMERA ONLY — LMB pans, RMB orbits, and no selection,
+ *                        deselection or order can happen while it is down. Every
+ *                        other camera binding doubles as a gameplay binding, so
+ *                        this is the one gesture that is safe by construction.
  *
  * KEYBOARD
  *   Arrows / edge        pan            Q / E            yaw
- *   W                    pan forward    Space            centre on selection
+ *   W                    pan forward    Space (tap)      centre on selection
  *   F                    frame selection            Shift+F  cinematic chase
  *   Tab / Shift+Tab      cycle subgroup (by ship class)
  *   Ctrl+1..9            assign control group       1..9   recall (2x = centre)
@@ -239,6 +243,16 @@ export class Controls {
   private tapA = KEY_UP;
   private tapS = KEY_UP;
   private tapD = KEY_UP;
+  /**
+   * Space: tap = centre on selection, hold = camera-drag modifier.
+   * KEY_UP when not pressed, otherwise seconds held.
+   */
+  private tapSpace = KEY_UP;
+  /**
+   * True once a Space-held drag has actually moved the camera, so releasing the
+   * key does not ALSO fire the tap action and re-centre the view.
+   */
+  private camDragUsed = false;
 
   // -- selection state -----------------------------------------------------
   /** Control groups 0..9 (index 0 is reachable via the `0` key). */
@@ -445,6 +459,7 @@ export class Controls {
       this.tapS += dt;
       if (this.tapS > INPUT.tapSeconds) this.tapS = KEY_PAN;
     }
+    if (this.tapSpace >= 0) this.tapSpace += dt;
     if (this.tapD >= 0) {
       this.tapD += dt;
       if (this.tapD > INPUT.tapSeconds) this.tapD = KEY_PAN;
@@ -555,6 +570,22 @@ export class Controls {
     this.lastY = this.curY;
     this.moved = false;
     this.cam.nudge();
+
+    // CAMERA-DRAG MODE. While Space is held the mouse only drives the camera:
+    // left drag pans, right drag orbits, and neither button can select, deselect
+    // or issue an order. Every other camera binding doubles as a gameplay
+    // binding — left-drag band-selects, right-drag is an order or the move disc
+    // — which is what "it's always messing with me the selection and point"
+    // describes. One modifier that suspends gameplay input entirely is the only
+    // thing that makes moving the view safe by construction.
+    if (this.camDrag) {
+      this.mode = e.button === 2 ? 'orbit' : 'pan';
+      this.following = false;
+      this.camDragUsed = true;
+      this.cam.setDragging(true);
+      this.canvas.style.cursor = 'grabbing';
+      return;
+    }
 
     if (e.button === 0) {
       if (e.altKey) {
@@ -689,6 +720,7 @@ export class Controls {
     this.mode = 'none';
     this.moved = false;
     this.cam.setDragging(false);
+    this.updateCursorClass();
 
     if (mode === 'select') {
       // An armed cursor mode outranks selection, drag or not — the player is
@@ -753,6 +785,7 @@ export class Controls {
     this.tapA = KEY_UP;
     this.tapS = KEY_UP;
     this.tapD = KEY_UP;
+    this.tapSpace = KEY_UP;
     this.resetPointer();
   };
 
@@ -1205,7 +1238,22 @@ export class Controls {
 
   private setCursor(mode: CursorMode): void {
     this._cursor = mode;
-    this.canvas.style.cursor = mode === 'none' ? '' : 'crosshair';
+    this.updateCursorClass();
+  }
+
+  /** True while Space is held: the mouse drives the camera and nothing else. */
+  private get camDrag(): boolean {
+    return this.tapSpace >= 0;
+  }
+
+  /**
+   * The pointer cursor. Camera-drag mode outranks an armed order cursor,
+   * because while it is on the order cursor cannot fire anyway.
+   */
+  private updateCursorClass(): void {
+    this.canvas.style.cursor = this.camDrag
+      ? 'grab'
+      : this._cursor === 'none' ? '' : 'crosshair';
   }
 
   // -------------------------------------------------------------------------
@@ -1230,6 +1278,15 @@ export class Controls {
       const t = this.tapD;
       this.tapD = KEY_UP;
       if (t >= 0 && t <= INPUT.tapSeconds && sel.length > 0) this.orderDock();
+    } else if (e.code === 'Space') {
+      const t = this.tapSpace;
+      this.tapSpace = KEY_UP;
+      // A tap that was never used to drag the camera still centres the view.
+      if (t >= 0 && t <= INPUT.tapSeconds && !this.camDragUsed && sel.length > 0) {
+        this.cam.frame(sel, this.world);
+      }
+      this.camDragUsed = false;
+      this.updateCursorClass();
     }
   };
 
@@ -1301,8 +1358,14 @@ export class Controls {
         return;
 
       case 'Space':
+        // Deferred to keyup, exactly like A / S / D: a TAP centres on the
+        // selection, a HOLD turns the mouse into a camera controller (see
+        // `camDrag` in onPointerDown). Reported as "it's always messing with me
+        // the selection and point" — every drag binding the camera had was
+        // also a gameplay binding, so there was no way to move the view
+        // without risking an order or losing a selection.
         e.preventDefault();
-        if (sel.length > 0) this.cam.frame(sel, this.world);
+        this.tapSpace = 0;
         return;
 
       case 'KeyF':

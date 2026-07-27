@@ -1621,14 +1621,64 @@ function truss(ctx: Ctx, from: V3, to: V3, side: V3, width: number, rail: number
 }
 
 /**
+ * Highest surface directly below `(x, z)` and at or under `yFrom`, or
+ * `-Infinity` if nothing is down there.
+ *
+ * A downward ray reduces to a 2D point-in-triangle test in the XZ plane
+ * followed by a barycentric interpolation of Y, so no ray/plane maths is
+ * needed. The XZ bounding-box reject in front of it throws out well over 99%
+ * of the triangles for a few compares each, which is what keeps a linear scan
+ * over the whole mesh affordable: this is called a couple of dozen times per
+ * hull at build time, never at runtime.
+ */
+function surfaceYBelow(m: Mesh, x: number, z: number, yFrom: number): number {
+  const p = m.pos, idx = m.idx;
+  let best = -Infinity;
+  for (let t = 0; t < idx.length; t += 3) {
+    const a = idx[t] * 3, b = idx[t + 1] * 3, c = idx[t + 2] * 3;
+    const ax = p[a], az = p[a + 2];
+    const bx = p[b], bz = p[b + 2];
+    const cx = p[c], cz = p[c + 2];
+    if (x < Math.min(ax, bx, cx) || x > Math.max(ax, bx, cx)) continue;
+    if (z < Math.min(az, bz, cz) || z > Math.max(az, bz, cz)) continue;
+    const den = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
+    if (Math.abs(den) < 1e-9) continue;               // edge-on to the ray
+    const w0 = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / den;
+    const w1 = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / den;
+    const w2 = 1 - w0 - w1;
+    if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+    const y = w0 * p[a + 1] + w1 * p[b + 1] + w2 * p[c + 1];
+    if (y <= yFrom && y > best) best = y;
+  }
+  return best;
+}
+
+/**
  * Antenna / comms mast: tapered spar, collar rings, dish, and (optionally) a
  * masthead beacon. `beacon` defaults to true for named masts; the Mothership's
  * 26-spar antenna forest passes false, because 26 masthead lights was 26 of the
  * nav lights the round-2 critique counted.
+ *
+ * The base is SNAPPED down onto whatever geometry is already beneath it.
+ * Mast bases used to be authored as literal coordinates, which only holds while
+ * the structure underneath keeps the height it had when the number was typed —
+ * the Mothership's two spire flankers stood at y = 150 with x = 30 against a
+ * spire half-width of 26, so they hung 64 m off the end of nothing. Snapping
+ * makes contact a property of the geometry instead of a property of the
+ * author's arithmetic. A mast whose base was already correct moves by at most
+ * the sink depth.
  */
 function mast(ctx: Ctx, base: V3, dir: V3, length: number, r: number, beacon = true): void {
   const m = ctx.m;
   const d = norm(dir);
+  // Only for near-vertical masts: a flank-mounted spar has no meaningful
+  // "ground" straight below it.
+  if (d[1] > 0.7) {
+    const ground = surfaceYBelow(m, base[0], base[2], base[1] + r * 2);
+    // Sink the foot so the spar root is buried and the collar reads as a
+    // fitting rather than a floating ring.
+    if (ground > -Infinity) base = [base[0], ground - Math.max(1.5, r * 2), base[2]];
+  }
   const seg = ctx.lod === 0 ? 7 : 5;
   tube(m, base, d, length, r, r * 0.35, seg, M_METAL, 0.72, false, true);
   if (ctx.lod === 2) return;
@@ -1910,6 +1960,11 @@ function macroStructure(
     share?: number;
     /** Where the painted band sits, as a station fraction (0 aft .. 1 nose). */
     paintAt?: number;
+    /**
+     * Where the painted band sits AROUND the section, as a fraction of the ring
+     * (0 keel .. 0.5 dorsal). Defaults to the upper flank.
+     */
+    paintRing?: number;
   },
 ): void {
   const rng = ctx.rng;
@@ -1991,24 +2046,37 @@ function macroStructure(
   }
 
   // --- faction paint: ONE contiguous band per side, 0.15 x length ----------
+  //
+  // ROUND 3. The band was placed at ring index `nr * 0.02`. Profiles are
+  // authored as half sections running BOTTOM to TOP and then mirrored, so
+  // index 0 is the keel: every capital in the game was painting its livery on
+  // the underside of its own belly, where no camera in an RTS ever looks. That
+  // is why the Mothership reads as "made of scrap metal" — it has no faction
+  // colour on it at all from any angle the player can reach, only bare plate.
+  // 0.30 of the ring lands on the upper flank, which is the face a top-down
+  // tactical camera actually sees.
   if (ctx.lod < 2 && room(ctx) > reserve) {
     const sP = lerp(sMin, sMax, clamp(o.paintAt ?? 0.66, 0.05, 0.9));
-    const iP = nr * 0.02;
-    const dsP = sk.dsFor(sP, iP, L * 0.15);
+    const iP = nr * clamp(o.paintRing ?? 0.30, 0, 0.5);
+    const dsP = sk.dsFor(sP, iP, L * 0.19);
+    // The painted plate is deliberately NOT subdivided into structural cells.
+    // `cell` is ~26 m on the Mothership, so the band came out as a 12 x 3 grid
+    // of proud cells with lit lips around each one, which is a stack of
+    // shipping containers before the shader has even been consulted. Livery
+    // goes on ONE smooth face; the break-up is the shader's job.
+    const cellP = Math.max(cell * 8, L * 0.08);
     if (isFinite(dsP) && sP + dsP < sMax) {
-      // Narrow: the shader quantises a paint mask onto its macro plate grid, so
-      // a WIDE painted field comes out as a checkerboard of orange rectangles
-      // (the round-2 "Maersk deck load"). A band one-and-a-half plates tall
-      // reads as a stripe of livery instead.
-      const diP = nr * 0.045;
+      // Height: one-and-a-half structural plates. Tall enough to read as a
+      // stripe of livery at fleet range, short enough that it stays a stripe.
+      const diP = nr * 0.055;
       for (const side of [iP, mirror[Math.round(iP) % nr]]) {
-        macroPlate(ctx, sk, sP, sP + dsP, side - diP, side + diP, proud * 0.22, M_PAINT, 1, cell);
+        macroPlate(ctx, sk, sP, sP + dsP, side - diP, side + diP, proud * 0.16, M_PAINT, 1, cellP);
       }
       const sT = lerp(sMin, sMax, clamp((o.paintAt ?? 0.66) - 0.34, 0.03, 0.85));
       const dsT = sk.dsFor(sT, iP, L * 0.07);
       if (isFinite(dsT) && sT + dsT < sMax) {
         for (const side of [iP, mirror[Math.round(iP) % nr]]) {
-          macroPlate(ctx, sk, sT, sT + dsT, side - diP * 0.6, side + diP * 0.6, proud * 0.2, M_TRIM, 1, cell);
+          macroPlate(ctx, sk, sT, sT + dsT, side - diP * 0.6, side + diP * 0.6, proud * 0.14, M_TRIM, 1, cellP);
         }
       }
     }
@@ -3426,18 +3494,6 @@ function buildMothership(ctx: Ctx): void {
     // One 700 m run per side still lets the eye count bays against a 2 km hull.
     for (const idx of [9, NR - 1 - 9]) catwalk(ctx, sk, sk.ns * 0.34, sk.ns * 0.66, idx, 3.0, 30);
   }
-  if (ctx.lod < 2 && has(ctx, 3000)) {
-    // Antenna forest — clusters of masts, not one lonely spike.
-    const rngA = ctx.rng;
-    for (let k = 0; k < n(ctx, 26); k++) {
-      if (room(ctx) < 2400) break;
-      const z = rngA.range(-700, 640);
-      const x = rngA.range(-150, 150);
-      const y = 200 + rngA.range(0, 40);
-      mast(ctx, [x, y, z], norm([rngA.range(-0.2, 0.2), 1, rngA.range(-0.2, 0.2)]), rngA.range(24, 74), rngA.range(0.7, 1.8), false);
-    }
-  }
-
   // -------------------------------------------------------------------------
   // MACRO STRUCTURE, then dressing.
   // -------------------------------------------------------------------------
@@ -3450,6 +3506,30 @@ function buildMothership(ctx: Ctx): void {
     hullLen: ctx.spec.length, masses: 14, share: 0.48, paintAt: 0.74,
     sMin: 1.0, sMax: sk.ns - 2.0,
   });
+
+  // Antenna forest — clusters of masts, not one lonely spike. Placed AFTER the
+  // macro masses so a mast lands on top of the mass it shares a station with:
+  // the masses stand 17-28 m proud, which would otherwise swallow most of a
+  // 24 m spar snapped to the bare skin underneath them.
+  if (ctx.lod < 2 && has(ctx, 3000)) {
+    const rngA = ctx.rng;
+    for (let k = 0; k < n(ctx, 26); k++) {
+      if (room(ctx) < 2400) break;
+      const z = rngA.range(-700, 640);
+      const x = rngA.range(-150, 150);
+      const dir = norm([rngA.range(-0.2, 0.2), 1, rngA.range(-0.2, 0.2)]);
+      const length = rngA.range(24, 74);
+      const r = rngA.range(0.7, 1.8);
+      // Find the real deck height from 420 m up, above everything on the hull.
+      // The old code assumed a flat dorsal at y = 200-240 and any spar drawn
+      // over a lower station simply hung in space. Anything that finds no deck,
+      // or finds only the belly through a gap, is dropped rather than planted
+      // in the void.
+      const deck = surfaceYBelow(ctx.m, x, z, 420);
+      if (deck < 40) continue;
+      mast(ctx, [x, deck, z], dir, length, r, false);
+    }
+  }
 
   // Dressing — one density field shared by both passes so the armour belts run
   // continuously through the midships seam instead of restarting at it.

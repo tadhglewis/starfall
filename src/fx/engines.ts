@@ -168,10 +168,23 @@ import { P, type ParticleSystem } from './particles';
  */
 const LOD_IMPOSTOR = 3;
 
-/** Positions kept per fighter trail. */
-const TRAIL_POINTS = 18;
+/**
+ * Positions kept per trail.
+ *
+ * 18 x 0.035 s was 0.63 s of history. At a fighter cruise that is about six
+ * hull lengths of ribbon, which is far too short to show the SHAPE of a
+ * manoeuvre: a fighter takes roughly a second to swing through a hard turn, so
+ * a 0.63 s wake is gone before the turn finishes and every trail on screen
+ * reads as a straight dash. Curvature is the whole point of a wake — it is the
+ * only thing that tells the player which way a contact is breaking. 32 samples
+ * at 0.05 s is 1.6 s, long enough to hold a complete turn.
+ *
+ * Cost is linear in both: one instanced quad per (point - 1) per live trail,
+ * so the busiest preset goes from 260 x 17 to 260 x 31 segments.
+ */
+const TRAIL_POINTS = 32;
 /** Seconds between trail samples. TRAIL_POINTS * TRAIL_STEP = trail duration. */
-const TRAIL_STEP = 0.035;
+const TRAIL_STEP = 0.05;
 /** Trail slots recycled after this long without being touched, seconds. */
 const TRAIL_STALE = 0.7;
 
@@ -274,8 +287,13 @@ const PLUME_MIN_PX_L = 6.0;
  */
 const PLUME_MAX_W_HULL = 0.90;
 const PLUME_MAX_L_HULL = 2.0;
-/** Fighter wake half-width. Sub-pixel ribbons just alias, so clamp them. */
-const TRAIL_MIN_PX = 0.5;
+/**
+ * Fighter wake half-width floor, in pixels. Sub-pixel ribbons just alias.
+ * 0.5 px of HALF-width is a 1 px line, which at fleet range is exactly the
+ * width at which a thin additive streak dissolves into the background — the
+ * wakes were technically drawn and practically invisible.
+ */
+const TRAIL_MIN_PX = 1.15;
 
 /** Nav-light colours, linear HDR. Saturated on purpose — they must pop. */
 const COL_PORT = [2.3, 0.07, 0.035];
@@ -756,8 +774,15 @@ void main() {
   // bloom threshold along its whole length and smears into a comet. The head is
   // now only 45% of the way to white, so it blooms at the nozzle and not for its
   // entire 0.6 s of history.
-  vec3 col = mix(vColor, mix(vColor, vec3(1.0), 0.45), 1.0 - smoothstep(0.0, 0.22, vAge));
-  col = mix(col, vColor * 0.05, smoothstep(0.22, 1.0, vAge));
+  //
+  // ROUND 3: the cool-off ran to vColor * 0.05 over age 0.22..1.0, which on an
+  // ADDITIVE ribbon means the tail contributes essentially nothing no matter
+  // what alpha says. Combined with the cubic alpha taper it made the length of
+  // the wake a lie — the geometry was there, the curve was not visible. The
+  // tail now cools to a third of the drive colour, which still separates hot
+  // head from cold tail while leaving the whole ribbon on screen.
+  vec3 col = mix(vColor, mix(vColor, vec3(1.0), 0.45), 1.0 - smoothstep(0.0, 0.18, vAge));
+  col = mix(col, vColor * 0.34, smoothstep(0.18, 0.92, vAge));
 
   gl_FragColor = vec4(col, a);
 
@@ -1786,8 +1811,30 @@ export class EngineFx implements RenderSystem {
     // contrails, but they are THIN and PALE and the hull is unambiguously the
     // subject. Width 0.085 -> 0.055 of hull radius and peak strength 0.55 ->
     // 0.26, with the white-hot head demoted in TRAIL_FRAG.
-    const w0 = this.clsRadius[c] * 0.055;
-    const strength = 0.26 * Math.min(1, (fast - 0.22) / 0.45) * (0.4 + 0.6 * s.throttle);
+    //
+    // ROUND-3, from playtest: "flame trail needs to be long and curve, now
+    // missing, should be extremely visible". Three separate things were
+    // suppressing it, and the width was only one of them:
+    //
+    //  1. The emit gate was lowered to `fast >= 0.06` when trails were reported
+    //     missing, but this ramp still started at 0.22 and was never moved with
+    //     it. Between the two, `strength` came out NEGATIVE, so every ship
+    //     between 6% and 22% of cruise allocated a trail slot, wrote its history
+    //     and emitted segments that the fragment shader discarded. Full
+    //     strength needed 67% of cruise, which in practice is a charge only.
+    //  2. Alpha tapered as (1 - age)^3, so the back two thirds of the ribbon
+    //     were under 4% opacity — the part that carries the curve.
+    //  3. Half-width was 0.055 of hull radius, ~0.4 m on a fighter.
+    //
+    // The answer to "extremely visible" is LENGTH and CONTINUITY rather than
+    // width: a long thin contrail is what the reference frames run, and it is
+    // also what avoids the round-2 failure of a fat additive head blooming into
+    // a teardrop bigger than the hull. Width goes up modestly, the taper
+    // exponent drops so the tail survives to be seen, and the ramp now matches
+    // the gate it is supposed to follow.
+    const w0 = this.clsRadius[c] * 0.085;
+    const ramp = clamp01((fast - 0.06) / 0.30);
+    const strength = 0.40 * ramp * (0.45 + 0.55 * s.throttle);
     const inv = 1 / (count - 1);
 
     for (let k = 0; k < count - 1; k++) {
@@ -1805,10 +1852,10 @@ export class EngineFx implements RenderSystem {
       const ageB = (k + 1) * inv;
       // Width and alpha both taper, but alpha faster — a wake thins before it
       // narrows, otherwise the tail reads as a solid ribbon that stops dead.
-      const wA = w0 * (1 - ageA) * (1 - ageA * 0.35);
-      const wB = w0 * (1 - ageB) * (1 - ageB * 0.35);
-      const aA = strength * (1 - ageA) * (1 - ageA) * (1 - ageA);
-      const aB = strength * (1 - ageB) * (1 - ageB) * (1 - ageB);
+      const wA = w0 * (1 - ageA * 0.55);
+      const wB = w0 * (1 - ageB * 0.55);
+      const aA = strength * fadeAlong(ageA);
+      const aB = strength * fadeAlong(ageB);
 
       this.segCount = i + 1;
       const o = i * 4;
@@ -2129,6 +2176,31 @@ function buildPlumeGeometry(): THREE.InstancedBufferGeometry {
   // culling this draw would be wrong at any bound.
   g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Infinity);
   return g;
+}
+
+/** Clamp to 0..1. */
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+/**
+ * Alpha profile along a wake, `age` 0 at the nozzle to 1 at the oldest sample.
+ *
+ * A cubic falloff put the whole back half of the ribbon below 4% and threw
+ * away the section that shows the curve. This holds most of the length at a
+ * readable level and then drops off hard right at the end, so the wake still
+ * dissolves rather than stopping dead — the reason the cubic was there in the
+ * first place.
+ */
+function fadeAlong(age: number): number {
+  const body = 1 - age * age * 0.55;
+  return body * (1 - smooth01(age, 0.72, 1.0));
+}
+
+/** Hermite smoothstep, mirrors GLSL `smoothstep`. */
+function smooth01(x: number, e0: number, e1: number): number {
+  const t = clamp01((x - e0) / (e1 - e0));
+  return t * t * (3 - 2 * t);
 }
 
 /** Write one xyz sample into a trail ring buffer. */

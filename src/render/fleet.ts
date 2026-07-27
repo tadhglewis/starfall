@@ -290,6 +290,7 @@ const A_DAMAGE = INSTANCE_ATTRS[2];
 const A_SEED = INSTANCE_ATTRS[3];
 const A_FADE = INSTANCE_ATTRS[4];
 const A_SELECTED = INSTANCE_ATTRS[5];
+const A_HULL_R = INSTANCE_ATTRS[6];
 
 // ---------------------------------------------------------------------------
 // Module-scope scratch — nothing in the frame loop may allocate.
@@ -340,6 +341,7 @@ interface Bucket {
   aSeed: THREE.InstancedBufferAttribute;
   aFade: THREE.InstancedBufferAttribute;
   aSelected: THREE.InstancedBufferAttribute;
+  aHullR: THREE.InstancedBufferAttribute;
 }
 
 // ---------------------------------------------------------------------------
@@ -1174,6 +1176,10 @@ export class FleetRenderer implements RenderSystem {
     const seed = new Float32Array(capacity);
     const fade = new Float32Array(capacity);
     const selected = new Float32Array(capacity);
+    // Constant for the whole bucket: the shader scales its plating tiles off
+    // it so a 2.1 km Mothership is not panelled in the same 6 m plates as a
+    // 27 m interceptor.
+    const hullR = new Float32Array(capacity).fill(SHIP_SPECS[cls].radius);
 
     const mk = (arr: Float32Array, size: number, name: string): THREE.InstancedBufferAttribute => {
       const a = new THREE.InstancedBufferAttribute(arr, size);
@@ -1204,6 +1210,7 @@ export class FleetRenderer implements RenderSystem {
       aSeed: mk(seed, 1, A_SEED),
       aFade: mk(fade, 1, A_FADE),
       aSelected: mk(selected, 1, A_SELECTED),
+      aHullR: mk(hullR, 1, A_HULL_R),
     };
 
     this.applyShadow(b);
@@ -1255,6 +1262,7 @@ export class FleetRenderer implements RenderSystem {
     geo.deleteAttribute(A_DAMAGE);
     geo.deleteAttribute(A_SEED);
     geo.deleteAttribute(A_FADE);
+    geo.deleteAttribute(A_HULL_R);
     geo.deleteAttribute(A_SELECTED);
     b.mesh.dispose(); // frees instanceMatrix only, never the shared geometry
   }

@@ -61,6 +61,28 @@ const SEED = params.get('seed') ? hashSeed(params.get('seed')!) : (Math.random()
 const SHIP_VIEW = params.get('ship');
 /** Scenario presets for the capture harness. */
 const SCENARIO = params.get('scenario') ?? '';
+/**
+ * Camera override for the capture harness: `?cam={"dist":1400,"yaw":0.9,"pitch":0.2}`.
+ *
+ * `scripts/capture.mjs` has documented and forwarded this since it was written
+ * and nothing ever read it, so every `--cam` in every verification run was
+ * silently ignored and produced the scenario's default framing instead. That
+ * makes a screenshot harness worse than useless: it answers a question you did
+ * not ask while looking like it answered the one you did.
+ */
+const CAM_OVERRIDE = ((): { dist?: number; yaw?: number; pitch?: number } | null => {
+  const raw = params.get('cam');
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    const num = (k: string): number | undefined =>
+      typeof v[k] === 'number' && isFinite(v[k] as number) ? (v[k] as number) : undefined;
+    return { dist: num('dist'), yaw: num('yaw'), pitch: num('pitch') };
+  } catch {
+    console.warn('[starfall] ?cam= is not valid JSON, ignored');
+    return null;
+  }
+})();
 
 declare global {
   interface Window {
@@ -306,6 +328,19 @@ class Game {
 
   /** Capture-harness scenarios so screenshots are reproducible. */
   private applyScenario(): void {
+    this.placeScenario();
+    if (!CAM_OVERRIDE) return;
+    // Applied last so it beats the scenario's own framing, and as deltas
+    // because the rig exposes yaw/pitch read-only and drives them through
+    // springs. The capture harness always waits several seconds, which is far
+    // longer than the springs need to settle.
+    if (CAM_OVERRIDE.dist !== undefined) this.cam.distance = CAM_OVERRIDE.dist;
+    const dYaw = CAM_OVERRIDE.yaw !== undefined ? CAM_OVERRIDE.yaw - this.cam.yaw : 0;
+    const dPitch = CAM_OVERRIDE.pitch !== undefined ? CAM_OVERRIDE.pitch - this.cam.pitch : 0;
+    if (dYaw !== 0 || dPitch !== 0) this.cam.orbit(dYaw, dPitch);
+  }
+
+  private placeScenario(): void {
     const w = this.world;
     if (SHIP_VIEW) {
       // Isolated turntable: wipe the map, place one hull at the origin.

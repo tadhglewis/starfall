@@ -270,6 +270,7 @@ attribute float aDamage;
 attribute float aSeed;
 attribute float aFade;
 attribute float aSelected;
+attribute float aHullR;
 // --- per vertex (GEOMETRY ATTRIBUTE CONTRACT) ---
 attribute vec4  aMask;
 attribute float aAO;
@@ -282,6 +283,7 @@ varying vec4 vSfMask;     // aMask passthrough
 varying vec4 vSfTeamA;    // rgb = team primary, a = baked cavity AO
 varying vec3 vSfTeamB;    // team secondary
 varying vec4 vSfInst;     // x = damage, y = seed, z = fade, w = selected
+varying float vSfHullR;   // hull radius, metres — scales the plating tiles
 `;
 
 /** Captures the local-space surface frame. Injected after `<begin_vertex>`. */
@@ -291,6 +293,7 @@ const SF_VERT_LOCAL = /* glsl */ `
   vSfTeamA  = vec4(aTeamPrimary, aAO);
   vSfTeamB  = aTeamSecondary;
   vSfInst   = vec4(aDamage, aSeed, aFade, aSelected);
+  vSfHullR  = aHullR;
 `;
 
 /**
@@ -346,6 +349,7 @@ varying vec4 vSfMask;
 varying vec4 vSfTeamA;
 varying vec3 vSfTeamB;
 varying vec4 vSfInst;
+varying float vSfHullR;
 
 ${GLSL_NOISE}
 ${GLSL_UTIL}
@@ -446,9 +450,25 @@ void sfShadeHull(){
   // The macro domain is offset per ship so two Motherships do not carry an
   // identical armour-block layout. The offset is per INSTANCE, so the layout
   // is still welded to the hull and does not swim.
-  vec3 pm = p / uSfMacroTile + seed * 3.137;
-  vec3 pc = p / uSfTile;
-  vec3 pf = p / uSfFineTile;
+  // PLATING SCALE. Every hull used to be panelled at exactly the same absolute
+  // tile sizes: 6 m plates, 48 m armour blocks, 0.96 m rivet field. That is
+  // right for a frigate and absurd for a 2.1 km Mothership, which came out
+  // carrying ~350 plate cells along its length — a masonry wall, and the
+  // literal source of "the mothership is like made of scrap metal ... the whole
+  // thing is overly uniform". Real capitals are plated in panels proportional
+  // to the structure, not to the shipyard's smallest sheet.
+  //
+  // The exponent is well under 1 on purpose: plating grows with the hull but
+  // slower than the hull does, so a big ship still has MORE plates than a small
+  // one, they are just not fighting for the same 6 m of screen. Fighters and
+  // corvettes clamp to 1.0 and are completely unaffected.
+  float sfTileK = clamp(pow(max(vSfHullR, 1.0) / 40.0, 0.55), 1.0, 5.0);
+  float macroTile = uSfMacroTile * sfTileK;
+  float coarseTile = uSfTile * sfTileK;
+  float fineTile = uSfFineTile * sfTileK;
+  vec3 pm = p / macroTile + seed * 3.137;
+  vec3 pc = p / coarseTile;
+  vec3 pf = p / fineTile;
   sfUxM = vec2(pm.z * s.x, pm.y);
   sfUyM = vec2(pm.x * s.y, pm.z);
   sfUzM = vec2(pm.x * -s.z, pm.y);
@@ -472,8 +492,8 @@ void sfShadeHull(){
   // is now taken cleanly to zero rather than tailing off at 0.15, because a
   // 15% residual of a mipped-away plate layer is pure aliasing.
   float foot = max(max(fwidth(p.x), fwidth(p.y)), fwidth(p.z));
-  sfFine   = 1.0 - smoothstep(uSfFineTile * 0.16, uSfFineTile * 0.75, foot);
-  sfCoarse = 1.0 - smoothstep(uSfTile * 0.22, uSfTile * 1.10, foot);
+  sfFine   = 1.0 - smoothstep(fineTile * 0.16, fineTile * 0.75, foot);
+  sfCoarse = 1.0 - smoothstep(coarseTile * 0.22, coarseTile * 1.10, foot);
 
   // -- surface sampling -----------------------------------------------------
   vec4 dM = sfTri(uSfMacro,   sfUxM, sfUyM, sfUzM);   // never faded
@@ -577,7 +597,18 @@ void sfShadeHull(){
   vec3 base = diffuse * uSfBaseTint;
   // Macro blocks carry the value range (the review measured 8% bow to stern;
   // reference capitals run about 4:1 within one ship), plating modulates.
-  base *= mix(0.62, 1.32, macroVal);
+  //
+  // ROUND 3. macroVal was the one noise tier NOT budgeted by sfBusy, and it
+  // is the loudest: a 2.1:1 albedo swing quantised onto a 48 m tile grid, laid
+  // over every square metre of every hull. That is what a 2 km Mothership was
+  // actually showing at portrait range — not greebles, a brick wall — and it is
+  // why the ship reads as "made of scrap metal, overly uniform" no matter how
+  // much the geometry tiers are thinned. The block VALUE is now budgeted like
+  // every other noise tier, so a quiet armour face keeps its structure (the
+  // seam, the lip and the relief below are still unbudgeted) while losing the
+  // brickwork. Busy districts are unchanged.
+  float macroAmp = mix(0.34, 1.0, sfBusy);
+  base *= mix(1.0, mix(0.62, 1.32, macroVal), macroAmp);
   base *= mix(0.86, 1.14, plateMix);
   base = mix(base, uSfHullDark, panel * 0.62);     // panel lines read as dark seams
   base = mix(base, base * 0.68, grime * 0.55);     // soot and streaking
@@ -626,11 +657,19 @@ void sfShadeHull(){
   float paint = 0.0;
   vec3  teamCol = vSfTeamA.rgb;
   if (maskRaw > 0.02) {
-    float jitter = (macroVal - 0.5) * 0.46
-                 + (plateMix - 0.5) * 0.28
+    // ROUND 3. Every term here is quantised on the macro TILE grid (~48 m), so
+    // with macroVal at 0.46 and plateMix at 0.28 the break-up was itself
+    // drawing a grid of hard-edged rectangles across the band — the shader was
+    // manufacturing the exact "forty equal rectangles" the round-2 note asked
+    // us to stop painting, only now inside a single contiguous graphic, where
+    // it reads as a deck of shipping containers. The tile-locked terms are cut
+    // hard; the continuous noise terms, which do NOT snap to the grid, carry
+    // the break-up instead.
+    float jitter = (macroVal - 0.5) * 0.15
+                 + (plateMix - 0.5) * 0.12
                  + (grime - 0.5) * 0.18
-                 + (sf_noise(p * 0.052 + seed * 41.0) - 0.5) * 0.46   // ~19 m drift
-                 + (sf_noise(p * 0.34  + seed * 13.0) - 0.5) * 0.20;  // ~3 m fray
+                 + (sf_noise(p * 0.052 + seed * 41.0) - 0.5) * 0.50   // ~19 m drift
+                 + (sf_noise(p * 0.34  + seed * 13.0) - 0.5) * 0.22;  // ~3 m fray
     paint = smoothstep(0.34, 0.54, maskRaw + jitter * 0.55);
     // Two-tone: trim colour on the shoulder of the mask, identity colour in the
     // core of the block. Gives every hull a free secondary accent.
@@ -641,14 +680,17 @@ void sfShadeHull(){
     // fleet range the weathering integrates and a wide range just desaturates
     // the band into the hull, which is the "team identity does not survive to
     // fleet distance" note.
-    teamCol *= mix(0.78, 1.14, macroVal) * mix(0.92, 1.08, plateMix);
+    // Same reasoning as the jitter above: block-to-block weathering is fine,
+    // but at +-18% on a tile grid it was a chequerboard of oranges rather than
+    // a weathered field.
+    teamCol *= mix(0.90, 1.09, macroVal) * mix(0.95, 1.05, plateMix);
     // Chroma push, so the band is still a HUE and not a value at LOD2. Small
     // and in-shader on purpose: 'palette.ts' owns the colours themselves.
     float teamLum = dot(teamCol, vec3(0.2126, 0.7152, 0.0722));
     teamCol = max(vec3(0.0), mix(vec3(teamLum), teamCol, 1.16));
-    paint *= 1.0 - wear * 0.88;
-    paint *= 1.0 - macroSeam * 0.85;       // a structural seam cuts the graphic
-    paint *= 1.0 - sfEdge * 0.70;          // painted plate lips chip to metal
+    paint *= 1.0 - wear * 0.72;
+    paint *= 1.0 - macroSeam * 0.45;       // a structural seam cuts the graphic
+    paint *= 1.0 - sfEdge * 0.55;          // painted plate lips chip to metal
     base = mix(base, teamCol, paint);
   }
   // bare metal where any paint (team or factory bone) has been rubbed through

@@ -754,9 +754,38 @@ export class SelectionVisuals implements RenderSystem {
 
     // Dash period and marker radii are tied to view distance so the HUD keeps a
     // constant apparent density from cockpit range out to strategic zoom.
-    const camDist = Math.max(120, cam.position.length());
-    this.olMat.uniforms.uDashWorld.value = camDist * 0.018;
-    const destRadius = camDist * 0.020;
+    //
+    // THE DISTANCE MUST BE TO THE MARKER, NOT TO THE ORIGIN. This used to read
+    // `cam.position.length()`, which is the camera's distance from world zero.
+    // Starfall's battle is nowhere near world zero — a skirmish sits tens of
+    // kilometres out — so a camera 2 km from the action reported a "view
+    // distance" of 20 km and every marker was sized for a viewer ten times
+    // further away than the actual one. A destination ring came out as a
+    // 700 px circle across half the screen. Sizing off the distance to the
+    // point being marked is what the comment above always claimed was
+    // happening.
+    const camX = cam.position.x, camY = cam.position.y, camZ = cam.position.z;
+    const viewDist = (x: number, y: number, z: number): number => {
+      const ax = x - camX, ay = y - camY, az = z - camZ;
+      return Math.max(120, Math.sqrt(ax * ax + ay * ay + az * az));
+    };
+
+    // The order-line dash period is ONE uniform for the whole batch, so it gets
+    // the selection's own range rather than a per-line value.
+    let selDist = 0;
+    {
+      let cx = 0, cy = 0, cz = 0, n = 0;
+      for (let i = 0; i < Math.min(sel.length, MAX_SEL); i++) {
+        const s = world.ship(sel[i]);
+        if (!s) continue;
+        cx += s.pos.x; cy += s.pos.y; cz += s.pos.z; n++;
+      }
+      selDist = n > 0 ? viewDist(cx / n, cy / n, cz / n) : 1200;
+    }
+    this.olMat.uniforms.uDashWorld.value = selDist * 0.018;
+    // Dedup tolerance only — the ring each destination actually draws is sized
+    // from its own range below.
+    const destRadius = selDist * 0.020;
 
     let nBr = 0;
     let nRg = 0;
@@ -809,7 +838,7 @@ export class SelectionVisuals implements RenderSystem {
         this.dlColor[d3 + 1] = cg;
         this.dlColor[d3 + 2] = cb;
         this.dlAlpha[nDl] = 0.72;
-        this.dlDash[nDl] = camDist * 0.010;
+        this.dlDash[nDl] = viewDist(s.pos.x, s.pos.y, s.pos.z) * 0.010;
         nDl++;
       }
 
@@ -930,7 +959,7 @@ export class SelectionVisuals implements RenderSystem {
           this.lastDestZ[id] = dz;
           if (hasDest && o.manual && staticDest && this.pingCool[id] <= 0) {
             this.pingCool[id] = PING_COOLDOWN;
-            this.spawnPing(dx, dy, dz, camDist * 0.055, cr, cg, cb);
+            this.spawnPing(dx, dy, dz, viewDist(dx, dy, dz) * 0.055, cr, cg, cb);
           }
         }
       }
@@ -954,7 +983,7 @@ export class SelectionVisuals implements RenderSystem {
             this.rgCenter[r3] = dx;
             this.rgCenter[r3 + 1] = dy;
             this.rgCenter[r3 + 2] = dz;
-            this.rgRadius[nRg] = destRadius;
+            this.rgRadius[nRg] = viewDist(dx, dy, dz) * 0.020;
             const em = kind === 3 ? 1.6 : 1.4;
             this.rgColor[r3] = kind === 3 ? ATTACK_RGB.r : cr;
             this.rgColor[r3 + 1] = kind === 3 ? ATTACK_RGB.g : cg;
@@ -974,7 +1003,7 @@ export class SelectionVisuals implements RenderSystem {
             this.dlColor[d3 + 1] = cg;
             this.dlColor[d3 + 2] = cb;
             this.dlAlpha[nDl] = 0.62;
-            this.dlDash[nDl] = camDist * 0.010;
+            this.dlDash[nDl] = viewDist(dx, dy, dz) * 0.010;
             nDl++;
           }
         }
