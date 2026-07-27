@@ -590,7 +590,7 @@ function applyStance(world: World, s: Ship, tgtId: number, weaponRange: number):
   if (s.stance !== Stance.Aggressive) {
     // Neutral and Passive hold station and shoot from where they stand. Only
     // clean up an auto-attack whose victim no longer exists.
-    if (o.kind === 'attack' && !validEnemy(world, o.target ?? -1, s.team)) {
+    if (o.kind === 'attack' && !o.manual && !validEnemy(world, o.target ?? -1, s.team)) {
       o.kind = 'idle';
       o.target = undefined;
     }
@@ -599,7 +599,7 @@ function applyStance(world: World, s: Ship, tgtId: number, weaponRange: number):
 
   // Aggressive: break formation and close until the guns bear.
   if (tgtId < 0) {
-    if (o.kind === 'attack' && !validEnemy(world, o.target ?? -1, s.team)) {
+    if (o.kind === 'attack' && !o.manual && !validEnemy(world, o.target ?? -1, s.team)) {
       o.kind = 'idle';
       o.target = undefined;
     }
@@ -614,7 +614,7 @@ function applyStance(world: World, s: Ship, tgtId: number, weaponRange: number):
   if (d2 > hold * hold) {
     o.kind = 'attack';
     o.target = tgtId;
-  } else if (o.kind === 'attack' && o.target === tgtId) {
+  } else if (o.kind === 'attack' && !o.manual && o.target === tgtId) {
     // In the pocket — stop chasing so the flight model can hold the firing arc.
     o.kind = 'idle';
     o.target = undefined;

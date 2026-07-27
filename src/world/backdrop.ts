@@ -142,6 +142,28 @@ const _quat = new THREE.Quaternion();
 /** Angular radius of the primary star, radians (~0.27 deg, slightly tighter than Sol). */
 const SUN_ANGULAR_RADIUS = 0.0047;
 
+/**
+ * Sky tone shaping, applied to the baked radiance at RUNTIME ONLY.
+ *
+ * `SKY_PIVOT` is the linear radiance that holds still — set to the sky's own
+ * design mean (~0.09) so the bright strata keep the value they were authored at
+ * and everything quieter than the average falls away. `SKY_CONTRAST` is the
+ * exponent: 1 is a no-op, higher digs the voids out. `SKY_GAIN` trims the whole
+ * curve afterwards.
+ *
+ * These exist because the sky is baked to a cube once and the bake must stay
+ * untouched (the PMREM is integrated from it), so the only place to shape the
+ * visible sky without disturbing the lighting is on the way out.
+ */
+const SKY_PIVOT = 0.085;
+const SKY_CONTRAST = 2.15;
+const SKY_GAIN = 0.52;
+/**
+ * Hard ceiling on the shaped sky luminance, linear. Must stay below
+ * CONFIG.bloomThreshold or the backdrop blooms across the whole frame.
+ */
+const SKY_MAX = 0.72;
+
 /** Base wrap-box edge for the dust field, metres. Tiers scale off this. */
 const MOTE_BOX = 2600;
 
@@ -168,11 +190,27 @@ interface BackdropTier {
   flare: number;
 }
 
+/**
+ * NOTE ON `motes`: the camera-relative dust field is DISABLED.
+ *
+ * It was added as a parallax depth cue, and it actively destroyed the thing it
+ * was meant to help. Because the motes wrap around the camera in a 2.6 km box
+ * they always sit a few hundred metres away, so at any zoom the frame is full of
+ * near-field specks drifting past — which reads as flying through mist or a
+ * dust storm. That tells the eye the camera is inside a medium, and a 2.1 km
+ * capital sharing the frame with visible airborne motes reads SMALL, not large.
+ * Homeworld's void is empty; the scale comes from the hulls and the backdrop,
+ * never from foreground particles.
+ *
+ * Kept at 0 rather than deleted so the machinery survives for localised effects
+ * (a debris field, a nebula interior) where a bounded volume of drifting matter
+ * is motivated and does not follow the camera everywhere.
+ */
 const TIERS: Record<number, BackdropTier> = {
-  0: { stars: 11000, motes: 2000, cube: 512, detailOct: 0, flare: 0.0 },
-  1: { stars: 20000, motes: 4000, cube: 768, detailOct: 2, flare: 0.7 },
-  2: { stars: 32000, motes: 6500, cube: 1024, detailOct: 3, flare: 1.0 },
-  3: { stars: 46000, motes: 9000, cube: 1024, detailOct: 4, flare: 1.0 },
+  0: { stars: 11000, motes: 0, cube: 512, detailOct: 0, flare: 0.0 },
+  1: { stars: 20000, motes: 0, cube: 768, detailOct: 2, flare: 0.7 },
+  2: { stars: 32000, motes: 0, cube: 1024, detailOct: 3, flare: 1.0 },
+  3: { stars: 46000, motes: 0, cube: 1024, detailOct: 4, flare: 1.0 },
 };
 
 const MAX_STARS = TIERS[3].stars;
@@ -228,6 +266,11 @@ uniform vec3 uFieldUp;     // secondary, orthogonal brightness ramp
 uniform samplerCube uSky;  // the baked low-frequency nebula (rgb) + density (a)
 uniform float uTime;
 uniform float uFlare;
+/** Sky tone shaping — see the block above the star term. Runtime pass only. */
+uniform float uSkyPivot;
+uniform float uSkyContrast;
+uniform float uSkyGain;
+uniform float uSkyMax;
 uniform int uDetailOct;
 #endif
 
@@ -505,6 +548,35 @@ void main() {
     // white filigree over the entire sky that read as cotton wool rather than
     // as gas, and flattened the chroma of the field underneath it.
     col += vec3(0.105, 0.042, 0.078) * dens * dens * pow(sharp, 3.0) * 2.20;
+  }
+
+  // ---- sky tone shaping --------------------------------------------------
+  // Measured on the shipped frames: an empty patch of sky sat at median 0.54
+  // sRGB with a 1st percentile of 0.40, i.e. the darkest "void" in shot was
+  // brighter than a lit hull plate, and 0.04% of the battle frame fell below
+  // 0.06. Round 1 was rejected for being a near-black smear and the correction
+  // overshot into a milky field with no darks at all.
+  //
+  // A flat gain cannot fix that — it would drag the bright gas down with the
+  // void. This is a luminance-preserving power curve about uSkyPivot: below the
+  // pivot the sky falls away steeply toward black, above it the strata keep
+  // their radiance. Chroma is untouched because the ratio is applied to all
+  // three channels equally.
+  //
+  // Applied BEFORE the star and corona terms so point sources are not crushed
+  // along with the gas — the previous round's "stars drowned" note was caused by
+  // exactly that ordering mistake in reverse.
+  {
+    float sl = max(dot(col, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+    float shaped = pow(sl / uSkyPivot, uSkyContrast) * uSkyPivot * uSkyGain;
+    // CEILING. The nebula is a BACKDROP and must never reach the bloom
+    // threshold: with an HDR-only high-pass at ~1.06 linear, any patch of gas
+    // brighter than that halos, and because the gas covers most of the frame
+    // the halo is not a highlight but a screen-wide white wash that swallows
+    // the fleet. Clamping the shaped luminance below the threshold keeps bloom
+    // for the things that are actually incandescent — drives, beams, impacts.
+    shaped = min(shaped, uSkyMax);
+    col *= shaped / sl;
   }
 
   // ---- primary star, crisp ----------------------------------------------
@@ -1068,6 +1140,14 @@ export class Backdrop implements RenderSystem {
         uTime: { value: 0 },
         uFlare: { value: this.tier.flare },
         uDetailOct: { value: this.tier.detailOct },
+        // Tone shaping for the runtime pass only. The BAKE must stay unshaped:
+        // the PMREM is derived from the cube, and darkening the sky before it is
+        // integrated would silently pull the indirect light off the hulls, which
+        // is the exact coupling that broke the key/ambient ratio last round.
+        uSkyPivot: { value: SKY_PIVOT },
+        uSkyContrast: { value: SKY_CONTRAST },
+        uSkyGain: { value: SKY_GAIN },
+        uSkyMax: { value: SKY_MAX },
       },
       vertexShader: SKY_VERT,
       fragmentShader: SKY_FRAG,

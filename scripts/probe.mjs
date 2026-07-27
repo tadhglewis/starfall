@@ -24,7 +24,7 @@ const logs = [];
 page.on('console', (m) => logs.push(`[${m.type()}] ${m.text()}`));
 page.on('pageerror', (e) => logs.push(`[pageerror] ${e.message}`));
 
-await page.goto(`${url}/?capture=1`, { waitUntil: 'load', timeout: 60000 });
+await page.goto(`${url}/?capture=1&scenario=${arg('scenario','')}&ship=${arg('ship','')}`, { waitUntil: 'load', timeout: 60000 });
 await page.waitForFunction(() => window.__starfallReady === true, { timeout: 45000 }).catch(() => {});
 await page.waitForTimeout(wait);
 

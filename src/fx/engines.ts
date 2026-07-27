@@ -191,7 +191,23 @@ const ENGINE_STRIDE = 7;
 const BANK_STRIDE = 7;
 
 /** Throttle floor — a parked hull still has hot, idling nozzles. */
-const IDLE_THROTTLE = 0.18;
+const IDLE_THROTTLE = 0.30;
+
+/**
+ * Radiance multiplier on every drive emissive, in linear HDR.
+ *
+ * The bloom high-pass now triggers on genuinely HDR values (threshold ~1.06
+ * linear) rather than on any bright LDR surface. That is the correct policy —
+ * it stops sunlit hull plate from glowing — but it exposed that the drives were
+ * authored just BELOW 1.0, so the moment the threshold moved they stopped
+ * blooming and a mothership read as having no exhaust at all.
+ *
+ * An engine is an incandescent source and should sit above the white point on
+ * its own merits, so this pushes the cores properly into HDR instead of leaning
+ * on a low bloom threshold to fake it. Applied at the two emit points so every
+ * caller inherits it.
+ */
+const DRIVE_HDR = 2.6;
 /** Throttle jump within one frame that triggers an afterburner puff. */
 const BURNER_TRIGGER = 0.26;
 /** Seconds between afterburner puffs on one hull; also the burner-stretch window. */
@@ -210,7 +226,7 @@ const SPRITE_LIMIT = [2600, 5200, 9500, 14000];
  */
 const PLUME_LIMIT = [1600, 3400, 6500, 9000];
 /** Simultaneous fighter trails per quality preset. */
-const TRAIL_LIMIT = [24, 72, 150, 220];
+const TRAIL_LIMIT = [40, 120, 260, 420];
 /** Hulls allowed full detail (turbulent plume + trail + burner) per preset. */
 const DETAIL_BUDGET = [90, 200, 380, 620];
 
@@ -485,6 +501,10 @@ void main() {
 
 const PLUME_FRAG = /* glsl */ `
 #include <common>
+// Minimum share of the plume that survives the soft-depth term. See the block
+// where it is applied: the term may soften an intersection seam, never hide a
+// drive outright.
+const float PLUME_SOFT_FLOOR = 0.55;
 ${GLSL_NOISE}
 #include <logdepthbuf_pars_fragment>
 
@@ -612,7 +632,23 @@ void main() {
   if (uHasDepth > 0.5) {
     float sd = texture2D(uDepth, gl_FragCoord.xy / uResolution).x;
     float sceneZ = sf_plumeLinearDepth(sd);
-    dens *= clamp((sceneZ - vDepth) / max(vSize * 1.4, 0.5), 0.0, 1.0);
+    // The fade band must be a SEAM softener, not a second occlusion test.
+    //
+    // It was vSize * 1.4, i.e. proportional to the plume's own half-width with
+    // no cap. A Mothership plume is ~190 m across, so the band was ~270 m deep
+    // and swallowed the entire column: the nozzles are recessed into the hull,
+    // so essentially every fragment measured as "within a band-width of solid
+    // geometry" and the biggest drives in the game rendered completely
+    // invisible. That is the reported "mothership still no flame", and it
+    // appeared exactly when the depth texture was first wired up.
+    //
+    // Now: a band of a few metres regardless of hull size, and a floor so the
+    // term can only ever SOFTEN the intersection. An exhaust plume is emissive
+    // gas — where it genuinely passes behind solid hull the ordinary depth test
+    // already hides it, and this term has no business finishing the job.
+    float band = clamp(vSize * 0.30, 1.5, 24.0);
+    float soft = clamp((sceneZ - vDepth) / band, 0.0, 1.0);
+    dens *= mix(PLUME_SOFT_FLOOR, 1.0, soft);
     if (dens < 0.004) discard;
   }
 
@@ -1122,7 +1158,16 @@ export class EngineFx implements RenderSystem {
       this.clsRadius[c] = sp.radius;
       this.clsLength[c] = sp.length;
       this.clsSpeed[c] = sp.speed;
-      this.clsTrail[c] = sp.size === HullSize.Fighter ? 1 : 0;
+      // Drive wakes were limited to Fighters, which meant that in practice they
+      // almost never appeared: fighters are the smallest thing on screen and
+      // spend most of a match parked. Every hull that manoeuvres now lays one —
+      // it is the clearest read of who is moving and which way in a fleet
+      // engagement. Capitals are excluded because a 2 km hull crawling at 42 m/s
+      // would drag a stationary-looking smear behind it, which reads as a bug.
+      this.clsTrail[c] = sp.size === HullSize.Fighter
+        || sp.size === HullSize.Corvette
+        || sp.size === HullSize.Utility
+        || sp.size === HullSize.Frigate ? 1 : 0;
       this.clsHeat[c] = heatForSize(sp.size);
       this.clsPlumeW[c] = plumeWidthGain(sp.size);
       this.clsPlumeL[c] = plumeLengthGain(sp.size);
@@ -1486,7 +1531,7 @@ export class EngineFx implements RenderSystem {
     this.spriteCount = i + 1;
     const o = i * 4;
     this.sP[o] = x; this.sP[o + 1] = y; this.sP[o + 2] = z; this.sP[o + 3] = radius;
-    this.sC[o] = r; this.sC[o + 1] = g; this.sC[o + 2] = b; this.sC[o + 3] = intensity;
+    this.sC[o] = r; this.sC[o + 1] = g; this.sC[o + 2] = b; this.sC[o + 3] = intensity * DRIVE_HDR;
     this.sX[o] = shape; this.sX[o + 1] = seed; this.sX[o + 2] = minAngle; this.sX[o + 3] = flare;
   }
 
@@ -1532,7 +1577,8 @@ export class EngineFx implements RenderSystem {
     const o = i * 4;
     this.pPos[o] = x; this.pPos[o + 1] = y; this.pPos[o + 2] = z; this.pPos[o + 3] = halfWidth;
     this.pDir[o] = ax; this.pDir[o + 1] = ay; this.pDir[o + 2] = az; this.pDir[o + 3] = length;
-    this.pCol[o] = r; this.pCol[o + 1] = g; this.pCol[o + 2] = b; this.pCol[o + 3] = intensity;
+    this.pCol[o] = r; this.pCol[o + 1] = g; this.pCol[o + 2] = b;
+    this.pCol[o + 3] = intensity * DRIVE_HDR;
     this.pMod[o] = seed;
     this.pMod[o + 1] = throttle;
     this.pMod[o + 2] = turbulence;
@@ -1949,11 +1995,11 @@ function screenClamp(want: number, min: number, max: number): number {
  */
 function plumeWidthGain(size: HullSize): number {
   switch (size) {
-    case HullSize.Fighter: return 0.75;
-    case HullSize.Corvette: return 0.92;
-    case HullSize.Frigate: return 1.15;
-    case HullSize.Capital: return 1.45;
-    case HullSize.SuperCapital: return 1.75;
+    case HullSize.Fighter: return 0.85;
+    case HullSize.Corvette: return 1.10;
+    case HullSize.Frigate: return 1.60;
+    case HullSize.Capital: return 2.30;
+    case HullSize.SuperCapital: return 3.40;
     default: return 1.0;
   }
 }
@@ -1961,11 +2007,11 @@ function plumeWidthGain(size: HullSize): number {
 /** Plume length multiplier by hull size. See `plumeWidthGain`. */
 function plumeLengthGain(size: HullSize): number {
   switch (size) {
-    case HullSize.Fighter: return 0.80;
-    case HullSize.Corvette: return 0.88;
-    case HullSize.Frigate: return 1.05;
-    case HullSize.Capital: return 1.22;
-    case HullSize.SuperCapital: return 1.35;
+    case HullSize.Fighter: return 0.85;
+    case HullSize.Corvette: return 0.95;
+    case HullSize.Frigate: return 1.20;
+    case HullSize.Capital: return 1.50;
+    case HullSize.SuperCapital: return 1.80;
     default: return 0.95;
   }
 }

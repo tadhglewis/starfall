@@ -75,6 +75,16 @@ import type { QualitySettings } from '../core/types';
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
+/**
+ * Width of the bloom high-pass knee, in linear luminance.
+ *
+ * `UnrealBloomPass` defaults this to 0.01, which is a step function in practice.
+ * With an HDR-only threshold the knee needs to be a real ramp or every highlight
+ * visibly switches its bloom on and off as it crosses the line. 0.55 spreads the
+ * transition over roughly half a stop.
+ */
+const BLOOM_KNEE = 0.55;
+
 /** Shadow-camera basis, rebuilt in place every frustum update. */
 const _sx = new THREE.Vector3();
 const _sy = new THREE.Vector3();
@@ -1046,6 +1056,17 @@ export class Stage {
         tints[3].set(1.1, 0.97, 0.86);
         tints[4].set(1.16, 0.95, 0.8);
       }
+      // SOFT KNEE. UnrealBloomPass's high-pass defaults to smoothWidth 0.01,
+      // which is effectively a step: a pixel at threshold - epsilon contributes
+      // nothing and a pixel at threshold + epsilon contributes fully. That is
+      // what makes thresholded bloom pop and crawl along moving highlights as
+      // they cross the line. A wide knee ramps the contribution in over a stop
+      // or so, so a drive flaring up blooms progressively instead of switching
+      // on. Costs nothing — it is one uniform on a pass that already runs.
+      const hp = bloom.highPassUniforms as
+        Record<string, { value: number }> | undefined;
+      if (hp && hp.smoothWidth) hp.smoothWidth.value = BLOOM_KNEE;
+
       this.bloomPass = bloom;
       composer.addPass(bloom);
     }

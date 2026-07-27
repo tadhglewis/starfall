@@ -92,7 +92,13 @@
      gives way by SCROLLING rather than by scaling its type into
      illegibility — the graph keeps its authored 11 u labels at every size.
      At 1280x720 the whole tree still fits without scrolling. [C2][C4] */
-  max-height: calc(100vh - 2 * var(--sf-gutter));
+  /* Second cap, tighter than the one above and for a different reason: the
+     panel is bottom-anchored, so a tall one grows UP across the middle of the
+     play area. At 1600x900 it reached y=200 and swallowed right-clicks — a
+     right-click there hit a build tile and silently issued no order, which is
+     the reported "once selected I cannot right-click for more actions". The
+     panel may own the bottom-left corner; it may not own the upper-left sky. */
+  max-height: min(calc(100vh - 2 * var(--sf-gutter)), 66vh);
   background: var(--panel-fill, linear-gradient(
     170deg,
     rgba(11, 19, 29, 0.72) 0%,

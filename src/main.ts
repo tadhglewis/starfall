@@ -300,8 +300,10 @@ class Game {
           const r = SHIP_SPECS[s.cls].radius;
           this.cam.moveTo(0, 0, 0, true);
           this.cam.distance = r * 2.9;
-          // Hero three-quarter angle for hull inspection shots.
-          this.cam.orbit(0.85, 0.16);
+          // Hero three-quarter from ASTERN. The old front-quarter angle put the
+          // engine block on the far side of the hull, so drive plumes — the
+          // thing most often being checked in a turntable — were never in shot.
+          this.cam.orbit(2.45, 0.18);
           // Capture-only: pin the key light to a flattering front-left-high
           // angle so a turntable shot is not judged on a backlit hull.
           this.stage.sun.position.set(-0.62, 0.46, 0.64).normalize().multiplyScalar(1e6);
@@ -320,21 +322,28 @@ class Game {
         ShipClass.Destroyer,
       ];
       const rng = new Rng(SEED ^ 0xbeef);
+      const combatants: number[] = [];
       for (let t = 0; t < 2; t++) {
         const team = t === 0 ? Team.Player : Team.Enemy;
         const side = t === 0 ? -1 : 1;
         for (let i = 0; i < 46; i++) {
           const cls = roster[Math.min(roster.length - 1, Math.floor(rng.next() ** 2 * roster.length))];
-          w.spawnShip(
+          const s = w.spawnShip(
             cls, team,
             mid.x + side * rng.range(900, 2600) + rng.gauss() * 200,
             mid.y + rng.gauss() * 320,
             mid.z + rng.gauss() * 900,
           );
+          if (s) combatants.push(s.id);
         }
       }
       this.cam.moveTo(mid.x, mid.y, mid.z, true);
-      this.cam.distance = 3400;
+      // `frame` is an explicit framing verb, which both fits the whole
+      // engagement and disarms the rig's one-shot cinematic compose latch.
+      // Without it the latch picked a single hero hull and closed to ~400 m,
+      // which put a 5 km battle almost entirely outside the frame — 144 live
+      // tracers and a firing ion beam were being drawn off-camera.
+      this.cam.frame(combatants, w);
     }
   }
 

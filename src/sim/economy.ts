@@ -205,8 +205,25 @@ export function stepEconomy(world: World, dt: number): void {
 
     if (s.team === Team.Player && s.sinceHit <= dt * 1.5) _playerHit = true;
 
-    if (s.dockedIn < 0 && s.order.kind === 'harvest' && SHIP_SPECS[s.cls].harvest) {
-      stepCollector(world, s, dt);
+    if (s.dockedIn < 0 && SHIP_SPECS[s.cls].harvest) {
+      // A parked collector is a bug, not a decision. Anything with a harvest
+      // capability that has run out of orders puts itself back on the field.
+      //
+      // Production already hands a newly built collector a harvest order, but
+      // the collectors placed at map start never had one, so an opening fleet
+      // sat idle next to a resource field until the player noticed. Self-
+      // assigning here covers both, and covers a collector that finishes a
+      // player-issued move and would otherwise stop for good.
+      //
+      // Only `idle` is claimed: a manual move, dock or attack-move order is the
+      // player overriding the default and must be left alone until it completes.
+      if (s.order.kind === 'idle' && s.queue.length === 0) {
+        s.order.kind = 'harvest';
+        s.order.rock = undefined;
+        s.order.manual = false;
+        s.harvestPhase = 0;
+      }
+      if (s.order.kind === 'harvest') stepCollector(world, s, dt);
     }
 
     const p = world.producers.get(s.id);

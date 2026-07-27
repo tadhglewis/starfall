@@ -52,9 +52,9 @@ export const CONFIG = {
    * little because the key light is now 2.5x stronger, so the lips that cross
    * it are hotter than they were.
    */
-  bloomThreshold: 0.62,
-  bloomStrength: 0.46,
-  bloomRadius: 0.72,
+  bloomThreshold: 1.06,
+  bloomStrength: 0.58,
+  bloomRadius: 0.58,
   /**
    * TONE-MAP EXPOSURE. 2.0 -> 1.22, and this time the comment is the value.
    *
@@ -82,7 +82,7 @@ export const CONFIG = {
    * knob to touch, not the first: it moves the sky and the hulls together and
    * therefore cannot fix a hull-to-sky ratio, which is the thing being graded.
    */
-  exposure: 1.22,
+  exposure: 1.08,
 
   /**
    * FILMIC GRADE — see renderer.ts FILMIC_SHADER.

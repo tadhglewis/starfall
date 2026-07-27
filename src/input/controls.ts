@@ -20,7 +20,8 @@
  *   RMB drag vertically  MOVE DISC — raises/lowers the destination off the
  *                        tactical plane. `moveGizmo` exposes the line + disc for
  *                        the UI to draw. Release commits the 3D move.
- *   MMB drag / Alt+LMB   orbit          Shift+MMB drag   pan
+ *   MMB drag             pan            Shift+MMB / Alt+LMB   orbit
+ *   RMB drag horizontally orbit (the order is cancelled)
  *   Wheel                multiplicative zoom
  *
  * KEYBOARD
@@ -78,6 +79,17 @@ export const INPUT = {
   dragPixels: 5,
   /** Pixels of vertical RMB travel before the move disc engages. */
   gizmoPixels: 7,
+  /**
+   * Pixels of HORIZONTAL right-drag travel before the gesture becomes a camera
+   * orbit and the pending order is cancelled.
+   *
+   * Deliberately much larger than `gizmoPixels`. Sharing that 7 px threshold
+   * meant an ordinary right-CLICK with a few pixels of hand movement was
+   * reclassified as an orbit, so the order silently never issued — the reported
+   * "once selected I cannot right-click for more actions". An order is the
+   * common intent and must win ties; orbiting is a deliberate sweep.
+   */
+  orbitPixels: 26,
   /** Milliseconds between clicks that still count as a double-click. */
   doubleMs: 330,
   /** Milliseconds between control-group taps that count as a double-tap. */
@@ -135,6 +147,9 @@ export interface MoveGizmo {
 
 const _hit = new Vector3();
 const _ndc: NdcPoint = { x: 0, y: 0 };
+
+/** Follow re-aim dead zone, as a fraction of orbit distance. See `trackFollow`. */
+const FOLLOW_DEADZONE = 0.035;
 
 /** Tap-state sentinels for the dual-purpose A/S/D keys. */
 const KEY_UP = -1;
@@ -206,6 +221,10 @@ export class Controls {
   private orderShip = -1;
   /** True while F-follow is latched; see `trackFollow`. */
   private following = false;
+  /** Last centroid the follow actually aimed at — see the dead zone in `trackFollow`. */
+  private followX = 0;
+  private followY = 0;
+  private followZ = 0;
   private orderRock = -1;
 
   // -- keyboard ------------------------------------------------------------
@@ -363,7 +382,29 @@ export class Controls {
       this.following = false;
       return;
     }
-    this.cam.moveTo(x / n, y / n, z / n);
+    x /= n;
+    y /= n;
+    z /= n;
+
+    // DEAD ZONE. Re-targeting every frame made the follow jitter: the fleet's
+    // centroid moves a little each tick (ships jockeying inside a formation,
+    // one hull dying and shifting the average), and feeding a new target into
+    // the focus spring 60 times a second means it is always accelerating toward
+    // a point that has already moved. The result reads as a camera that never
+    // quite settles.
+    //
+    // Only re-aim once the centroid has drifted a meaningful fraction of the
+    // orbit distance, which is also what makes the follow scale: at 200 m out a
+    // 4 m drift matters, at 20 km it does not.
+    const dead = this.cam.distance * FOLLOW_DEADZONE;
+    const dx = x - this.followX;
+    const dy = y - this.followY;
+    const dz = z - this.followZ;
+    if (dx * dx + dy * dy + dz * dz < dead * dead) return;
+    this.followX = x;
+    this.followY = y;
+    this.followZ = z;
+    this.cam.moveTo(x, y, z);
   }
 
   /**
@@ -503,7 +544,18 @@ export class Controls {
         this.mode = 'select';
       }
     } else if (e.button === 1) {
-      this.mode = e.shiftKey ? 'pan' : 'orbit';
+      // MIDDLE DRAG PANS. It used to orbit, with pan hidden behind Shift, which
+      // left the game with no plain mouse-drag pan at all: left-drag band-selects
+      // and right-drag orders or orbits. Before selecting anything a stray
+      // band-drag is harmless, so the gap only shows up once you have a
+      // selection — at which point dragging destroys the selection AND does not
+      // move the camera, which reads as "once selected I cannot pan".
+      //
+      // Middle-drag-to-pan is also the convention nearly every RTS and every 3D
+      // tool uses. Orbit keeps three bindings (Shift+middle, Alt+left, and a
+      // horizontal right-drag), so nothing is lost.
+      this.mode = e.shiftKey ? 'orbit' : 'pan';
+      this.following = false;
       this.cam.setDragging(true);
     } else if (e.button === 2) {
       if (this._cursor !== 'none') {
@@ -564,7 +616,8 @@ export class Controls {
         const tx = this.curX - this.downX;
         const ty = this.curY - this.downY;
         const thresh = INPUT.gizmoPixels * INPUT.gizmoPixels;
-        if (tx * tx > thresh && tx * tx > ty * ty) {
+        const orbitThresh = INPUT.orbitPixels * INPUT.orbitPixels;
+        if (tx * tx > orbitThresh && tx * tx > ty * ty) {
           // Horizontal claims the orbit unconditionally — including when the
           // press landed on a hull. Wanting to swing the camera around a ship
           // you are looking at is the common case, and switching the mode is
@@ -741,7 +794,19 @@ export class Controls {
       const d2 = dx * dx + dy * dy;
       const dist = Math.sqrt(this.cam.distanceTo2(s.pos.x, s.pos.y, s.pos.z));
       const rPix = SHIP_SPECS[s.cls].radius * this.cam.pixelsPerMetre(dist);
-      const reach = Math.max(rPix, INPUT.pickPixels);
+      // THIS FALLBACK IS ONLY FOR SHIPS TOO SMALL TO HIT PRECISELY.
+      //
+      // It used to reach `max(rPix, pickPixels)`, i.e. the hull's whole
+      // projected BOUNDING-SPHERE radius. For a Mothership at 3 km that is
+      // hundreds of pixels, so clicking empty space most of a kilometre from the
+      // hull still selected it, and the geometry-accurate ray added in
+      // render/picking.ts was overruled by this the moment it correctly missed.
+      // That is the reported "selection is not by geometry".
+      //
+      // Anything whose footprint is already larger than the forgiveness radius
+      // must be hit by the ray or not at all.
+      if (rPix > INPUT.pickPixels) continue;
+      const reach = INPUT.pickPixels;
       if (d2 > reach * reach) continue;
       // Rank by how deep inside the hull's own footprint the cursor sits, then
       // by depth — so a fighter in front of a mothership still wins the click.
