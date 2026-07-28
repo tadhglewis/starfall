@@ -29,8 +29,20 @@ export const CONFIG = {
 
   // --- economy ---
   startResources: 2600,
-  supplyCapBase: 60,
-  supplyPerCarrier: 20,
+  /**
+   * Fleet supply. A mothership grants `supplyCapBase` and each carrier
+   * `supplyPerCarrier`, so a starting fleet caps at 150 and a fleet with three
+   * carriers at 315.
+   *
+   * Raised from 60/20. "Fleet supply could loosen, now too tight for
+   * MAGNIFICENT battles." At 120 a player who built nothing but interceptors
+   * (1 supply each) topped out at roughly 120 hulls, and a real line of battle —
+   * destroyers at 8, frigates at 4 — capped out around fifteen ships. That is a
+   * skirmish. The renderer is instanced and the sim is pooled and spatially
+   * hashed; neither of them was the thing saying no.
+   */
+  supplyCapBase: 150,
+  supplyPerCarrier: 55,
 
   // --- combat feel ---
   autoAcquireRange: 2400,

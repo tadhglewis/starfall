@@ -286,7 +286,10 @@ const PLUME_MIN_PX_L = 6.0;
  * and the hull are at the same depth, a world-space cap IS a screen-space cap.
  */
 const PLUME_MAX_W_HULL = 0.90;
-const PLUME_MAX_L_HULL = 2.0;
+// 2.0 hull lengths is 4.2 km of exhaust on the Mothership; it was set when the
+// plume could not be seen and it never bound on anything. A drive plume that is
+// longer than the ship reads as a comet, not as thrust.
+const PLUME_MAX_L_HULL = 0.85;
 /**
  * Fighter wake half-width floor, in pixels. Sub-pixel ribbons just alias.
  * 0.5 px of HALF-width is a 1 px line, which at fleet range is exactly the
@@ -455,10 +458,19 @@ varying float vFade;
 varying float vMass;
 varying float vDepth;
 varying float vSize;
+varying float vEnv;
 
 void main() {
   vec3 ax = aDir.xyz;
-  vec3 org = aPos.xyz;
+  // CLEAR THE HULL. Nozzles are recessed: on the Mothership the mounts sit at
+  // z = -982 against an aft plane at z = -1050, so the first 68 m of every
+  // column was inside solid geometry. With the ordinary depth test on and no
+  // soft-depth term (see main.ts — reading the live depth attachment is a
+  // feedback loop) that intersection is a HARD STRAIGHT CUT across the plume,
+  // which is the reported clipping. Starting the column just aft of the mouth
+  // removes the intersection instead of trying to hide it, and the nozzle
+  // sprite still marks the real throat.
+  vec3 org = aPos.xyz + ax * (aDir.w * 0.16);
 
   vec3 toCam = cameraPosition - org;
   float camDist = max(length(toCam), 1e-3);
@@ -502,6 +514,7 @@ void main() {
 
   vV = v;
   vU = u;
+  vEnv = position.z;
   vColor = aCol.rgb;
   vI = aCol.a;
   vSeed = aMod.x;
@@ -544,6 +557,7 @@ varying float vFade;
 varying float vMass;
 varying float vDepth;
 varying float vSize;
+varying float vEnv;
 
 /** Scene depth-buffer value -> positive linear view depth in metres. */
 float sf_plumeLinearDepth(float d) {
@@ -569,6 +583,12 @@ void main() {
   // never be reached and there is no polygon silhouette (CRITIQUE 1/5, 2/11).
   float prof = 0.52 * pow(max(1.0 - v, 0.0), 0.45) * (0.34 + 0.66 * smoothstep(0.0, 0.075, v));
 
+  // The GAS column must die well inside the QUAD, or the quad's own straight
+  // edge becomes the silhouette. Turbulence can push prof past the envelope at
+  // the tip, and an additive lobe at under a percent of peak is still a visible
+  // hard line once it has been through bloom. Clamping against the row's
+  // envelope guarantees the boundary is unreachable whatever turbulence does.
+  float envRow = max(vEnv, 0.05);
   if (vTurb > 0.001) {
     // Per-ship combustion turbulence, sampled PER FRAGMENT so the edge breaks
     // into wisps rather than into polygon corners. Seeded and scrolled along
@@ -578,6 +598,7 @@ void main() {
     prof *= 1.0 + n * vTurb * (0.30 + v * 1.25);
   }
 
+  prof = min(prof, envRow * 0.42);
   float rho = abs(u) / max(prof, 1e-4);
 
   // -- density --------------------------------------------------------------
@@ -634,7 +655,9 @@ void main() {
   float dens = (shell * 0.60 + core * 0.70) * axial * pinch
              + core * throat * 1.10
              + diamonds * 1.6;
-  dens *= vFade * mouth;
+  // Belt and braces: fade the last fifth of the quad's width to zero as well,
+  // so even a numerically odd frame cannot show the polygon.
+  dens *= vFade * mouth * (1.0 - smoothstep(0.80, 1.0, abs(u) / envRow));
 
   // Cheap reject FIRST. The Gaussian is zero over most of the quad's area, so
   // testing here rather than after the depth tap keeps a dependent texture read
@@ -2049,12 +2072,19 @@ function screenClamp(want: number, min: number, max: number): number {
  * 62 m mothership) the shipped half-widths run ~1.4 m to ~190 m, a 130x spread.
  */
 function plumeWidthGain(size: HullSize): number {
+  // ROUND 3. These were raised (SuperCapital 1.75 -> 3.40) while the plume was
+  // NOT DRAWING AT ALL — the WebGL feedback loop was dropping every plume draw,
+  // so the numbers were tuned against a blank screen. With the draw restored,
+  // 3.40 on a 62 m nozzle gives a 234 m half-width against a hull whose half
+  // beam is 206 m: the exhaust was WIDER THAN THE SHIP. Reported as "bad fx,
+  // too big". The spread between a fighter and a mothership is preserved; the
+  // absolute size is not.
   switch (size) {
     case HullSize.Fighter: return 0.85;
-    case HullSize.Corvette: return 1.10;
-    case HullSize.Frigate: return 1.60;
-    case HullSize.Capital: return 2.30;
-    case HullSize.SuperCapital: return 3.40;
+    case HullSize.Corvette: return 1.00;
+    case HullSize.Frigate: return 1.15;
+    case HullSize.Capital: return 1.30;
+    case HullSize.SuperCapital: return 1.55;
     default: return 1.0;
   }
 }
@@ -2064,9 +2094,9 @@ function plumeLengthGain(size: HullSize): number {
   switch (size) {
     case HullSize.Fighter: return 0.85;
     case HullSize.Corvette: return 0.95;
-    case HullSize.Frigate: return 1.20;
-    case HullSize.Capital: return 1.50;
-    case HullSize.SuperCapital: return 1.80;
+    case HullSize.Frigate: return 1.10;
+    case HullSize.Capital: return 1.25;
+    case HullSize.SuperCapital: return 1.35;
     default: return 0.95;
   }
 }

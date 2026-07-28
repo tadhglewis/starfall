@@ -51,6 +51,7 @@
 import * as THREE from 'three';
 import type { UiLayer } from '../core/contracts';
 import { bus } from '../core/bus';
+import { authorLinks, iconLink } from './links';
 import { CONFIG } from '../core/config';
 import { PALETTES, UI } from '../core/palette';
 import { SHIP_SPECS } from '../core/registry';
@@ -377,6 +378,9 @@ const GROUP_ORDER: ShipClass[] = [
   ShipClass.ResourceCollector,
 ];
 
+/** How long a now-playing credit stays on screen, seconds. */
+const NOW_PLAYING_SECONDS = 7;
+
 const SVG_HEAD = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round">';
 
 /**
@@ -599,6 +603,9 @@ export class Hud implements UiLayer {
 
   // -- layers --
   private readonly worldLayer: HTMLElement;
+  private nowPlaying!: HTMLElement;
+  /** Seconds the now-playing credit stays up. Counted down in `update`. */
+  private nowPlayingTimer = 0;
   private readonly hitFlash: HTMLElement;
   private readonly alertBanner: HTMLElement;
   private readonly alertTxt: Txt;
@@ -738,7 +745,21 @@ export class Hud implements UiLayer {
     // tab is empty at every supported size. Pointer-events stay off so neither
     // can eat a click.
     el('div', 'sf-mark sf-mark-t', root).textContent = 'E01.AI EXPERIMENT';
-    el('div', 'sf-mark sf-mark-b', root).textContent = 'e01.ai';
+    // NOW PLAYING. The score is streamed and shuffled, so the only moment
+    // anything can know what is on is when a deck starts a track. Crediting it
+    // while it plays is how a score is normally attributed — the menu list is
+    // the reference, this is the one the player actually reads.
+    this.nowPlaying = el('div', 'sf-nowplaying', root);
+
+    const markB = el('div', 'sf-mark sf-mark-b', root);
+    markB.textContent = 'e01.ai';
+    markB.title = 'Controls, credits and audio (F1)';
+    // No explicit teardown: `dispose` removes every node this HUD owns, and a
+    // listener on a removed node goes with it.
+    markB.addEventListener('click', () => {
+      opts.onCommand('menu');
+      bus.emit('ack', { kind: 'click' });
+    });
 
     // -- worldspace overlay sits under the chrome ---------------------------
     this.worldLayer = el('div', 'sf-world', root);
@@ -905,6 +926,37 @@ export class Hud implements UiLayer {
     el('div', 'sf-cap', clockCell).textContent = 'Elapsed';
     const clockVal = el('div', 'sf-clock sf-num', clockCell);
 
+    el('div', 'sf-rule', inner);
+
+    // MENU + CREDITS. The game had no way in to the controls list or the
+    // attributions, and a keyboard shortcut nobody is told about is not a way
+    // in either. Credits gets its own button rather than living one click
+    // deeper: it is the thing a viewer looks for first, and it is where the
+    // people whose work is in the build are named.
+    const menuCell = el('div', 'sf-cell sf-menu-cell', inner);
+    for (const [cmd, label, title] of [
+      ['menu', 'Menu', 'Controls, credits and audio (F1)'],
+      ['credits', 'Credits', 'Who made this, and whose music and sound it uses'],
+    ] as [string, string, string][]) {
+      const b = el('button', 'sf-menu-btn', menuCell) as HTMLButtonElement;
+      b.type = 'button';
+      b.textContent = label;
+      b.title = title;
+      b.addEventListener('click', () => {
+        this.opts.onCommand(cmd);
+        bus.emit('ack', { kind: 'click' });
+      });
+    }
+
+    // The author's marks sit in the same row, after a hairline: MENU, CREDITS,
+    // then X and (once the repository is public) GitHub. They are the only
+    // outbound links in the interface, so they belong beside the only other
+    // things in the strip that are not game state.
+    if (authorLinks().length > 0) {
+      el('span', 'sf-menu-sep', menuCell);
+      for (const l of authorLinks()) iconLink(menuCell, l.url, l.svg, l.title);
+    }
+
     return {
       res: new Txt(resVal), gain, gainTxt: new Txt(gain),
       supplyCell, supply: new Txt(supplyVal), supplyBar,
@@ -1005,7 +1057,7 @@ export class Hud implements UiLayer {
       this.tips.set(b, { t: d.tipTitle, b: d.tipBody + '  [' + d.key + ']' });
       this.bindTip(b);
       b.addEventListener('click', () => {
-        if (!b.disabled) this.opts.onCommand(d.cmd);
+        if (!b.disabled) { this.opts.onCommand(d.cmd); bus.emit('ack', { kind: 'click' }); }
       });
       this.orderBtns.push(b);
     }
@@ -1026,7 +1078,7 @@ export class Hud implements UiLayer {
       this.tips.set(b, { t: f.name + ' formation', b: f.body + '  [alt + ' + f.key + ']' });
       this.bindTip(b);
       b.addEventListener('click', () => {
-        if (!b.disabled) this.opts.onCommand('formation', f.f);
+        if (!b.disabled) { this.opts.onCommand('formation', f.f); bus.emit('ack', { kind: 'click' }); }
       });
       this.formBtns.push(b);
     }
@@ -1046,7 +1098,7 @@ export class Hud implements UiLayer {
       this.tips.set(b, { t: s.name + ' stance', b: s.body + '  [' + s.key + ']' });
       this.bindTip(b);
       b.addEventListener('click', () => {
-        if (!b.disabled) this.opts.onCommand('stance', s.s);
+        if (!b.disabled) { this.opts.onCommand('stance', s.s); bus.emit('ack', { kind: 'click' }); }
       });
       this.stanceBtns.push(b);
     }
@@ -1342,6 +1394,10 @@ export class Hud implements UiLayer {
 
   /** Drive the whole HUD. Call once per rendered frame, after the sim step. */
   update(world: World, camera: THREE.Camera, dt: number): void {
+    if (this.nowPlayingTimer > 0) {
+      this.nowPlayingTimer -= dt;
+      if (this.nowPlayingTimer <= 0) this.nowPlaying.classList.remove('is-on');
+    }
     this.world = world;
     this.now += dt;
 
@@ -1960,6 +2016,17 @@ export class Hud implements UiLayer {
 
   /** Detach every listener and remove this HUD's DOM. Sibling UI layers that
    *  share the root are left alone. Safe to call twice. */
+  /**
+   * Credit a track for a few seconds. Called by the integrator when the score
+   * starts one; the HUD does not know or care what the score is doing
+   * otherwise.
+   */
+  showNowPlaying(title: string, author: string): void {
+    this.nowPlaying.textContent = `\u266a  ${title} — ${author}`;
+    this.nowPlaying.classList.add('is-on');
+    this.nowPlayingTimer = NOW_PLAYING_SECONDS;
+  }
+
   dispose(): void {
     for (const off of this.offs) off();
     this.offs.length = 0;

@@ -815,6 +815,7 @@ export class BuildPanel implements UiLayer {
       const t = (e.target as HTMLElement).closest('.sf-tile') as HTMLElement | null;
       if (!t || t.classList.contains('is-gated')) return;
       this.onBuild(Number(t.dataset.cls) as ShipClass);
+      bus.emit('ack', { kind: 'queued' });
     };
     const onGridOver = (e: MouseEvent): void => {
       const t = (e.target as HTMLElement).closest('.sf-tile') as HTMLElement | null;
@@ -884,6 +885,7 @@ export class BuildPanel implements UiLayer {
       const t = (e.target as HTMLElement).closest('.sf-slot') as HTMLElement | null;
       if (!t || t.style.display === 'none') return;
       this.onCancel(Number(t.dataset.idx));
+      bus.emit('ack', { kind: 'deny' });
     };
     this.queueRow.addEventListener('click', onQueueClick);
     this.disposers.push(() => this.queueRow.removeEventListener('click', onQueueClick));
@@ -1187,6 +1189,7 @@ export class BuildPanel implements UiLayer {
       if (!n || !n.dataset.id) return;
       if (n.classList.contains('is-locked') || n.classList.contains('is-done')) return;
       this.onResearch(n.dataset.id);
+      bus.emit('ack', { kind: 'research' });
     };
     s.addEventListener('click', onClick);
     this.disposers.push(() => s.removeEventListener('click', onClick));

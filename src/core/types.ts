@@ -451,6 +451,19 @@ export interface GameEvents {
   notice: { text: string; kind: 'info' | 'warn' | 'alert' };
   /** Collector delivered cargo. */
   delivered: { team: Team; amount: number; x: number; y: number; z: number };
+  /**
+   * The player did something and deserves an answer.
+   *
+   * The game had no channel for this at all: it made a noise for gunfire, for
+   * hull impacts and for deaths — every one of them somebody else's — and was
+   * silent for selecting a ship, giving it an order, or pressing a button. An
+   * interface that never answers reads as broken long before it reads as quiet.
+   */
+  ack: {
+    kind: 'select' | 'order' | 'attack' | 'queued' | 'research' | 'dock' | 'click' | 'deny';
+    /** Number of units involved, for scaling the response. Optional. */
+    count?: number;
+  };
 }
 
 // ---------------------------------------------------------------------------

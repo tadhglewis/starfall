@@ -25,6 +25,7 @@ import { SHIP_SPECS } from '../core/registry';
 import { ALL_SHIP_CLASSES, Team, type ShipClass } from '../core/types';
 import { UI } from '../core/palette';
 import { SHIP_GLYPHS } from './hud';
+import { bus } from '../core/bus';
 import type { World } from '../sim/world';
 
 /** How often the roster is rebuilt, in seconds. */
@@ -156,7 +157,7 @@ export class FleetBar {
 
       const onClick = (e: MouseEvent): void => {
         gather();
-        if (this.ids.length === 0) return;
+        if (this.ids.length === 0) { bus.emit('ack', { kind: 'deny' }); return; }
         if (e.detail >= 2) this.opts.onFrame(this.ids);
         else this.opts.onSelect(this.ids, e.shiftKey);
       };

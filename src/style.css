@@ -1722,3 +1722,303 @@ body {
   text-transform: none;
   opacity: 0.42;
 }
+
+/* ---------------------------------------------------------------------------
+   Menu overlay — credits, controls, audio
+   --------------------------------------------------------------------------- */
+
+/* The overlay starts BELOW the status strip, so the two buttons that open it
+   stay live and undimmed. Covering them meant the button a player had just
+   pressed looked pressable and silently was not — the only ways out were Esc or
+   a backdrop click, neither of which is signposted. */
+.sf-menu {
+  position: fixed;
+  inset: var(--sf-topbar) 0 0 0;
+  z-index: 200;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(2, 5, 10, 0.72);
+  -webkit-backdrop-filter: blur(6px) saturate(105%);
+  backdrop-filter: blur(6px) saturate(105%);
+  pointer-events: auto;
+}
+
+.sf-menu.is-open { display: flex; }
+
+.sf-menu-sheet {
+  display: flex;
+  flex-direction: column;
+  width: min(880px, 88vw);
+  max-height: min(760px, 86vh);
+  /* Denser than a normal HUD panel. The others sit over the battle and want the
+     scene to survive through them; this one is a READING surface and body copy
+     over a moving nebula is not readable. */
+  background:
+    linear-gradient(170deg, rgba(10, 18, 28, 0.94) 0%, rgba(5, 10, 17, 0.96) 60%, rgba(3, 7, 12, 0.97) 100%);
+  border: var(--hair) solid var(--ui-line);
+  border-top-color: var(--ui-line-bright);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.6);
+  clip-path: polygon(
+    0 0, calc(100% - var(--cut)) 0, 100% var(--cut),
+    100% 100%, var(--cut) 100%, 0 calc(100% - var(--cut))
+  );
+}
+
+.sf-menu-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: var(--s3) var(--s4);
+  border-bottom: var(--hair) solid var(--ui-line);
+}
+
+.sf-menu-title {
+  font-size: var(--f-lg);
+  font-weight: 700;
+  letter-spacing: 0.32em;
+  color: var(--ui-text);
+}
+
+.sf-menu-tabs {
+  display: flex;
+  gap: var(--s1);
+  margin-left: auto;
+}
+
+.sf-menu-tab,
+.sf-menu-close {
+  padding: 5px 14px;
+  border: var(--hair) solid transparent;
+  background: none;
+  color: var(--ui-dim);
+  font-family: var(--font);
+  font-size: var(--f-sm);
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: color 110ms ease, border-color 110ms ease, background 110ms ease;
+}
+
+.sf-menu-tab:hover,
+.sf-menu-close:hover { color: var(--ui-text); }
+
+.sf-menu-tab.is-on {
+  color: var(--ui-text);
+  border-color: var(--ui-line);
+  background: rgba(95, 208, 255, 0.10);
+}
+
+.sf-menu-close { margin-left: var(--s2); font-size: var(--f-md); }
+
+.sf-menu-body {
+  padding: var(--s3) var(--s4) var(--s4);
+  overflow-y: auto;
+  color: var(--ui-text);
+  font-size: var(--f-sm);
+  line-height: 1.55;
+}
+
+.sf-menu-foot {
+  padding: var(--s2) var(--s4);
+  border-top: var(--hair) solid var(--ui-line);
+  color: var(--ui-dim);
+  font-size: var(--f-xs);
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+
+.sf-menu-h {
+  margin: var(--s3) 0 var(--s1);
+  color: var(--ui-res);
+  font-size: var(--f-xs);
+  font-weight: 700;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+}
+
+.sf-menu-h:first-child { margin-top: 0; }
+
+.sf-menu-lead {
+  margin: 0 0 var(--s3);
+  max-width: 66ch;
+  color: var(--ui-dim);
+}
+
+/* Two columns: the binding, then what it does. Grid rather than a table so a
+   long description wraps under itself instead of stretching the key column. */
+.sf-menu-keys {
+  display: grid;
+  grid-template-columns: minmax(9em, 15em) 1fr;
+  gap: 2px var(--s3);
+  margin: 0 0 var(--s2);
+}
+
+.sf-menu-keys dt {
+  color: var(--ui-res);
+  font-family: var(--mono);
+  font-size: var(--f-xs);
+}
+
+.sf-menu-keys dd {
+  margin: 0;
+  color: var(--ui-dim);
+}
+
+.sf-menu-credits {
+  margin: 0 0 var(--s2);
+  padding: 0;
+  list-style: none;
+}
+
+.sf-menu-credits li {
+  padding: 2px 0;
+  border-bottom: var(--hair) solid rgba(130, 190, 235, 0.10);
+}
+
+.sf-menu-by { color: var(--ui-dim); }
+.sf-menu-use { color: var(--ui-dim); font-size: var(--f-xs); }
+
+.sf-menu-link {
+  float: right;
+  color: var(--ui-res);
+  font-size: var(--f-xs);
+  text-decoration: none;
+  opacity: 0.75;
+}
+
+.sf-menu-link:hover { opacity: 1; text-decoration: underline; }
+
+.sf-menu-slider {
+  display: grid;
+  grid-template-columns: 7em 1fr 4em;
+  align-items: center;
+  gap: var(--s3);
+  padding: var(--s1) 0;
+}
+
+.sf-menu-slider input { width: 100%; accent-color: var(--team-player); }
+.sf-menu-num { color: var(--ui-dim); font-family: var(--mono); text-align: right; }
+
+/* The top-bar entry point. */
+.sf-menu-btn {
+  padding: 4px 12px;
+  border: var(--hair) solid var(--ui-line);
+  background: rgba(95, 208, 255, 0.06);
+  color: var(--ui-dim);
+  font-family: var(--font);
+  font-size: var(--f-xs);
+  font-weight: 700;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: color 110ms ease, border-color 110ms ease, background 110ms ease;
+}
+
+.sf-menu-btn:hover {
+  color: var(--ui-text);
+  border-color: var(--ui-line-bright);
+  background: rgba(95, 208, 255, 0.14);
+}
+
+/* The footer mark doubles as a way in, so it has to be clickable. */
+.sf-mark-b {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.sf-mark-b:hover { opacity: 0.8; }
+
+/* Now-playing credit.
+   Top centre, directly under the experiment mark — the two are both
+   attribution and they read as one block. NOT bottom-left, which is where it
+   started: the production panel is bottom-anchored and up to 84vh tall, so the
+   credit spent most of the game underneath it. Non-interactive: it is a
+   caption and must never take a click from the battle underneath. */
+.sf-nowplaying {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%) translateY(4px);
+  top: calc(var(--sf-topbar) + var(--s2) + 1.7em);
+  z-index: 6;
+  pointer-events: none;
+  font-family: var(--font);
+  font-size: var(--f-xs);
+  letter-spacing: 0.16em;
+  color: var(--ui-res);
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 700ms ease, transform 700ms ease;
+}
+
+.sf-nowplaying.is-on {
+  opacity: 0.9;
+  transform: translateX(-50%) translateY(0);
+}
+
+/* The two top-bar entry points sit side by side in one cell. */
+.sf-menu-cell {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--s1);
+}
+
+/* Icon links in the credits. Float right like the text sources they replace,
+   so the column edge stays straight down the list. */
+.sf-menu-icons {
+  float: right;
+  display: inline-flex;
+  gap: var(--s2);
+  align-items: center;
+}
+
+.sf-menu-icon {
+  display: block;
+  width: 1.15em;
+  height: 1.15em;
+  color: var(--ui-res);
+  opacity: 0.75;
+  transition: opacity 110ms ease, transform 110ms ease;
+}
+
+.sf-menu-icon svg { display: block; width: 100%; height: 100%; }
+
+.sf-menu-icon:hover { opacity: 1; transform: translateY(-1px); }
+
+/* Author marks in the status strip, beside MENU and CREDITS. */
+.sf-menu-sep {
+  width: var(--hair);
+  align-self: stretch;
+  min-height: 1.3em;
+  margin: 0 var(--s1);
+  background: var(--ui-line);
+}
+
+.sf-iconlink {
+  display: block;
+  width: 1.15em;
+  height: 1.15em;
+  color: var(--ui-dim);
+  opacity: 0.8;
+  transition: color 110ms ease, opacity 110ms ease, transform 110ms ease;
+}
+
+.sf-iconlink svg { display: block; width: 100%; height: 100%; }
+
+.sf-iconlink:hover {
+  color: var(--ui-text);
+  opacity: 1;
+  transform: translateY(-1px);
+}
+
+/* The tribute leads the credits, so it gets a rule and a little more air. */
+.sf-menu-tribute {
+  margin: 0 0 var(--s3);
+  padding: 0 0 var(--s3);
+  max-width: 72ch;
+  border-bottom: var(--hair) solid rgba(130, 190, 235, 0.14);
+  color: var(--ui-text);
+  font-style: italic;
+}

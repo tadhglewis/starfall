@@ -114,6 +114,60 @@ export const INPUT = {
   keyYawRate: 1.25,
 };
 
+/**
+ * The control scheme, as data.
+ *
+ * The header comment above is the prose version and the handlers below are the
+ * truth, but the MENU needs a list it can render, and a keymap hand-copied into
+ * the UI layer is the kind of thing that is correct exactly once. Keeping it in
+ * this file at least puts it under the nose of whoever changes a binding.
+ */
+export const CONTROL_HELP: readonly { group: string; rows: readonly (readonly [string, string])[] }[] = [
+  {
+    group: 'Selecting',
+    rows: [
+      ['Left click', 'select a ship'],
+      ['Left drag', 'band select'],
+      ['Shift / Ctrl + click', 'add to / toggle in the selection'],
+      ['Double click', 'select every visible ship of that class'],
+      ['Tab / Shift+Tab', 'cycle subgroup by class'],
+      ['Ctrl+A', 'select all'],
+      ['Ctrl+1..9 / 1..9', 'assign / recall control group (recall twice to centre)'],
+      ['Fleet bar (left edge)', 'select a whole class; double click to frame it'],
+      ['Esc', 'cancel an armed order, else clear the selection'],
+    ],
+  },
+  {
+    group: 'Ordering',
+    rows: [
+      ['Right click', 'context order — attack, dock, guard, harvest or move'],
+      ['Right drag up / down', 'move disc: set the destination ALTITUDE'],
+      ['Shift + any order', 'queue it instead of replacing'],
+      ['A / M / G', 'arm attack-move / move / guard, then click'],
+      ['S', 'stop'],
+      ['D', 'dock'],
+      ['H', 'harvest'],
+      ['Alt+0..7', 'formation — none, delta, broad, wall, sphere, claw, line, auto'],
+      ['Z X C V', 'stance — aggressive, neutral, passive, evasive'],
+    ],
+  },
+  {
+    group: 'Camera',
+    rows: [
+      ['Hold SPACE + drag', 'CAMERA ONLY — left pans, right orbits, no orders fire'],
+      ['Middle drag', 'pan'],
+      ['Alt + left drag', 'orbit'],
+      ['Right drag sideways', 'orbit (cancels the pending order)'],
+      ['Wheel', 'zoom'],
+      ['Arrows / W / screen edge', 'pan'],
+      ['Q / E', 'yaw'],
+      ['Hold A / S / D', 'pan (a TAP is the command instead)'],
+      ['Space (tap)', 'centre on the selection'],
+      ['F / Shift+F', 'frame and follow the selection / cinematic chase'],
+    ],
+  },
+];
+
 /** Cursor modes armed by a hotkey and consumed by the next click. */
 export type CursorMode = 'none' | 'attackMove' | 'move' | 'guard';
 
@@ -1009,9 +1063,16 @@ export class Controls {
    */
   private assignSelection(src: number[] | null): void {
     const sel = this.world.selection;
+    const had = sel.length;
     sel.length = 0;
     if (src) for (let i = 0; i < src.length; i++) sel.push(src[i]);
     bus.emit('selection', this.selPayload);
+    // Acknowledge a selection the player GAINED. Clearing is deliberately
+    // silent: an empty selection is the resting state, and beeping on the way
+    // back to it turns every misclick into a complaint.
+    if (sel.length > 0 && sel.length !== had) {
+      bus.emit('ack', { kind: 'select', count: sel.length });
+    }
   }
 
   /** As {@link assignSelection}, but also drops the Tab subgroup cycle state. */
@@ -1132,12 +1193,14 @@ export class Controls {
       const t = this.world.ship(shipId);
       if (t && t.team !== Team.Player) {
         commandAttack(this.world, sel, shipId, queue);
+        bus.emit('ack', { kind: 'attack', count: sel.length });
         bus.emit('notice', { text: 'ATTACKING', kind: 'warn' });
         return;
       }
       if (t && sel.indexOf(t.id) < 0) {
         if (SHIP_SPECS[t.cls].hangar > 0) commandDock(this.world, sel, shipId);
         else orderGuard(this.world, sel, shipId);
+        bus.emit('ack', { kind: SHIP_SPECS[t.cls].hangar > 0 ? 'dock' : 'order', count: sel.length });
         return;
       }
     }
@@ -1147,6 +1210,7 @@ export class Controls {
       if (rock) {
         if (this.selectionHasCollector()) {
           commandHarvest(this.world, sel, rockId);
+          bus.emit('ack', { kind: 'order', count: sel.length });
           bus.emit('notice', { text: 'HARVESTING', kind: 'info' });
         } else {
           commandMove(
@@ -1159,6 +1223,7 @@ export class Controls {
 
     this.cam.rayPlaneY(r, this.selectionCentroidY(), _hit);
     commandMove(this.world, sel, _hit.x, _hit.y, _hit.z, queue, this.formationFor(sel));
+    bus.emit('ack', { kind: 'order', count: sel.length });
   }
 
   /** Consume an armed cursor mode (A / M / G) at the click point. */
@@ -1173,7 +1238,7 @@ export class Controls {
     if (shipId < 0) shipId = this.pickScreen(this.curX, this.curY, -1);
 
     if (mode === 'guard') {
-      if (shipId >= 0) orderGuard(this.world, sel, shipId);
+      if (shipId >= 0) { orderGuard(this.world, sel, shipId); bus.emit('ack', { kind: 'order', count: sel.length }); }
       return;
     }
     if (mode === 'attackMove' && shipId >= 0) {
@@ -1188,6 +1253,7 @@ export class Controls {
     const f = this.formationFor(sel);
     if (mode === 'attackMove') {
       commandAttackMove(this.world, sel, _hit.x, _hit.y, _hit.z, queue, f);
+      bus.emit('ack', { kind: 'attack', count: sel.length });
       bus.emit('notice', { text: 'ATTACK MOVE', kind: 'warn' });
     } else {
       commandMove(this.world, sel, _hit.x, _hit.y, _hit.z, queue, f);
@@ -1272,6 +1338,7 @@ export class Controls {
       this.tapS = KEY_UP;
       if (t >= 0 && t <= INPUT.tapSeconds && sel.length > 0) {
         commandStop(this.world, sel);
+        bus.emit('ack', { kind: 'order', count: sel.length });
         bus.emit('notice', { text: 'HOLDING POSITION', kind: 'info' });
       }
     } else if (e.code === 'KeyD') {
@@ -1503,6 +1570,7 @@ export class Controls {
       return;
     }
     commandHarvest(this.world, sel, rock);
+    bus.emit('ack', { kind: 'order', count: sel.length });
     bus.emit('notice', { text: 'HARVESTING', kind: 'info' });
   }
 
@@ -1515,6 +1583,7 @@ export class Controls {
       return;
     }
     commandDock(this.world, sel, bay);
+    bus.emit('ack', { kind: 'dock', count: sel.length });
     bus.emit('notice', { text: 'DOCKING', kind: 'info' });
   }
 

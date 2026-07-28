@@ -49,6 +49,7 @@ import { BandOverlay } from './ui/bandOverlay';
 import { FleetBar } from './ui/fleetBar';
 import { SelectionVisuals } from './ui/selection';
 import { Audio } from './core/audio';
+import { Menu } from './ui/menu';
 
 // ---------------------------------------------------------------------------
 // Boot parameters
@@ -173,6 +174,7 @@ class Game {
   picker!: ShipPicker;
   fleetBar!: FleetBar;
   audio!: Audio;
+  menu!: Menu;
   ai!: EnemyAI;
 
   private accumulator = 0;
@@ -263,6 +265,13 @@ class Game {
     });
 
     this.hud = new Hud(uiRoot, this.world, { onCommand: (c, a) => this.onCommand(c, a) });
+    // The menu owns no game state: it reads the credit lists straight out of the
+    // audio modules and the keymap out of `controls.ts`, so nothing on it can
+    // drift from what the game actually does.
+    this.menu = new Menu(uiRoot, {
+      volumes: () => this.audio.getVolume(),
+      setVolumes: (m, s, mu) => this.audio.setVolume(m, s, mu),
+    });
     // The build panel is pure presentation — it reports intent and the
     // integrator drives the economy. Without these three callbacks wired the
     // panel rendered correctly and did nothing at all when clicked.
@@ -290,12 +299,17 @@ class Game {
         if (!add) sel.length = 0;
         for (const id of ids) if (sel.indexOf(id) < 0) sel.push(id);
         bus.emit('selection', { ids: sel });
+        // The fleet bar writes the selection here rather than through
+        // `Controls`, so it has to raise its own acknowledgement — the one in
+        // `assignSelection` never sees this path.
+        bus.emit('ack', { kind: 'select', count: sel.length });
       },
       onFrame: (ids) => {
         const sel = this.world.selection;
         sel.length = 0;
         for (const id of ids) sel.push(id);
         bus.emit('selection', { ids: sel });
+        bus.emit('ack', { kind: 'select', count: sel.length });
         this.cam.frame(sel, this.world);
       },
     });
@@ -310,6 +324,11 @@ class Game {
     this.ai = new EnemyAI(this.world, Team.Enemy, 1);
 
     this.audio = new Audio();
+    // The score credits itself on screen while it plays. The HUD knows nothing
+    // about the music and the audio module knows nothing about the HUD; this is
+    // the only place that has both. Set AFTER `audio` exists — the HUD is built
+    // a hundred lines earlier in the boot sequence.
+    this.audio.onTrackChange = (t): void => this.hud.showNowPlaying(t.title, t.author);
     const unlockAudio = () => {
       void this.audio.start();
       window.removeEventListener('pointerdown', unlockAudio);
@@ -411,6 +430,8 @@ class Game {
 
   private onCommand(cmd: string, _arg?: unknown): void {
     if (cmd === 'tactical') this.tactical.toggle();
+    else if (cmd === 'menu') this.menu.toggle('controls');
+    else if (cmd === 'credits') this.menu.toggle('credits');
   }
 
   /**

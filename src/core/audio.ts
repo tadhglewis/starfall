@@ -38,6 +38,8 @@ import { Rng } from './rng';
 import { SHIP_SPECS } from './registry';
 import { HullSize, Team, type GameEvents, type WeaponKind } from './types';
 import type { World } from '../sim/world';
+import { MusicDirector, type MusicTrack } from './music';
+import { SampleBank, type EngineLoop } from './samples';
 
 // ---------------------------------------------------------------------------
 // Tuning
@@ -66,6 +68,35 @@ const CLUSTER_DEATH = 260;
 const NOISE_SECONDS = 3;
 /** Reverb impulse length, seconds. Short — this is hull resonance, not a hall. */
 const IR_SECONDS = 1.9;
+
+/**
+ * Looping engine voices. Beyond a handful the ear stops resolving individual
+ * drives and starts hearing a texture, at which point more voices buy nothing.
+ */
+const ENGINE_VOICES = 7;
+
+/** Below this fraction of cruise a drive is idling and gets no loop. */
+const ENGINE_MIN_THROTTLE = 0.12;
+
+/**
+ * Beyond this range a drive is not worth a voice, metres.
+ *
+ * Generous on purpose. The ranking below already picks the seven loudest
+ * candidates and the falloff reference tracks the closest of them, so this is
+ * only a sanity bound on the search — not the mix. At the old 7 km the default
+ * battle camera (15 km out) had every mover outside the cutoff and the engine
+ * bed was silent exactly when the whole fleet was on screen.
+ */
+const ENGINE_MAX_DIST = 42000;
+
+/** One engine-bed candidate. */
+interface EngCand { id: number; d: number; score: number }
+
+/** Engine-bed candidate scratch. Module scope: the scan must not allocate. */
+const _engCand: EngCand[] = [];
+
+/** Hoisted comparator — the engine scan runs every world tick. */
+const byScore = (a: EngCand, b: EngCand): number => b.score - a.score;
 
 /** How long the combat "heat" accumulator takes to decay by 1/e, seconds. */
 const HEAT_TAU = 2.6;
@@ -371,10 +402,40 @@ export class Audio {
   private lfx = 0;
   private lfy = 0;
   private lfz = -1;
+  /** Listener right axis (`e[0..2]` of the camera matrix), for sample panning. */
+  private lrx = 1;
+  private lry = 0;
+  private lrz = 0;
 
   // --- adaptive ambience ---
   /** Decaying accumulator of combat activity, 0..~10. */
   private heat = 0;
+  /** Earliest context time at which another acknowledgement may fire. */
+  private nextAck = 0;
+  /**
+   * Notified whenever the score starts a track, so the UI can credit it while
+   * it plays. Set by the integrator; the director is private.
+   */
+  onTrackChange: ((t: MusicTrack) => void) | null = null;
+
+  /**
+   * Recorded layers. Both are optional at every point: if WebAudio never
+   * starts, or a file 404s, the synthesised graph carries the whole mix on its
+   * own exactly as it did before they existed.
+   */
+  private music: MusicDirector | null = null;
+  private samples: SampleBank | null = null;
+
+  /**
+   * The engine bed: up to `ENGINE_VOICES` looping drives, assigned each scan to
+   * the nearest MOVING hulls.
+   *
+   * One loop per ship would be hundreds of voices and would sound like a swarm
+   * of wasps; one loop for the whole fleet would not pan. A handful of the
+   * nearest movers is what the ear actually resolves, and it is the same
+   * approach the visual LOD takes for the same reason.
+   */
+  private engines: Array<{ id: number; loop: EngineLoop; band: string }> = [];
   /** Smoothed 0..1 battle intensity driving the drone filter and swell. */
   private intensity = 0;
   /** Smoothed 0..1 proximity to the nearest capital hull. */
@@ -400,6 +461,7 @@ export class Audio {
     this.offs.push(bus.on('built', this.onBuilt));
     this.offs.push(bus.on('delivered', this.onDelivered));
     this.offs.push(bus.on('notice', this.onNotice));
+    this.offs.push(bus.on('ack', this.onAck));
   }
 
   // -------------------------------------------------------------------------
@@ -465,6 +527,12 @@ export class Audio {
       this.ambientSrcs.length = 0;
       for (let i = 0; i < this.voices.length; i++) this.voices[i].steal(now);
       this.voices.length = 0;
+      for (const e of this.engines) e.loop.stop();
+      this.engines.length = 0;
+      this.music?.dispose();
+      this.music = null;
+      this.samples?.dispose();
+      this.samples = null;
       this.master?.disconnect();
       this.sfxBus?.disconnect();
       this.musicBus?.disconnect();
@@ -479,6 +547,11 @@ export class Audio {
   }
 
   /** Set the three mix faders. Values are clamped to 0..1 and persist across restarts. */
+  /** Current levels, 0..1, for the menu's sliders. */
+  getVolume(): { master: number; sfx: number; music: number } {
+    return { master: this.volMaster, sfx: this.volSfx, music: this.volMusic };
+  }
+
   setVolume(master: number, sfx: number, music: number): void {
     this.volMaster = clamp(master, 0, 1);
     this.volSfx = clamp(sfx, 0, 1);
@@ -489,6 +562,7 @@ export class Audio {
     this.master.gain.setTargetAtTime(this.volMaster, t, 0.03);
     this.sfxBus.gain.setTargetAtTime(this.volSfx, t, 0.03);
     this.musicBus.gain.setTargetAtTime(this.volMusic * 0.9, t, 0.05);
+    this.music?.setVolume(1);
   }
 
   // -------------------------------------------------------------------------
@@ -533,6 +607,28 @@ export class Audio {
     this.verbIn = verbIn;
 
     this.buildAmbient(ctx, music);
+
+    // --- recorded layers -----------------------------------------------------
+    // The score goes on the music bus so the existing music slider still owns
+    // it; the samples go on the sfx bus for the same reason. Neither is awaited:
+    // the game is playable and audible before a byte of either has arrived.
+    //
+    // `import.meta.env.BASE_URL` rather than a bare path, so a build served from
+    // a sub-directory still resolves its own assets.
+    const base = import.meta.env.BASE_URL ?? '/';
+    try {
+      this.music = new MusicDirector(ctx, music, base);
+      this.music.onTrack = (t): void => this.onTrackChange?.(t);
+      this.music.setVolume(1);
+    } catch {
+      this.music = null;
+    }
+    try {
+      this.samples = new SampleBank(ctx, sfx, base);
+      void this.samples.load();
+    } catch {
+      this.samples = null;
+    }
   }
 
   /** One shared buffer of white noise; every noise layer reads it at a random offset. */
@@ -659,6 +755,41 @@ export class Audio {
   // Payloads are reused by the emitter, so every field is copied immediately.
   // -------------------------------------------------------------------------
 
+  /**
+   * Interface acknowledgements. These bypass the aggregator entirely: they are
+   * never clustered, never spatialised and never stolen, because they are a
+   * direct answer to something the player just did and a delayed or dropped
+   * answer is worse than none. The only guard is a short cooldown so holding a
+   * key down cannot machine-gun the same click.
+   */
+  private onAck = (p: GameEvents['ack']): void => {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    const now = ctx.currentTime;
+    if (now < this.nextAck) return;
+    this.nextAck = now + 0.07;
+    const n = p.count ?? 1;
+    switch (p.kind) {
+      case 'select':
+        // A bigger selection answers a little louder and a little lower: the
+        // fleet bar's "select every interceptor" should not sound identical to
+        // clicking one scout.
+        this.samples?.play('ackSelect', 0.34, 0, 0, clamp(1.14 - n * 0.012, 0.86, 1.14));
+        break;
+      case 'order':
+        this.samples?.play('ackOrder', 0.40, 0, 0, clamp(1.10 - n * 0.010, 0.88, 1.10));
+        break;
+      case 'attack':
+        this.samples?.play('uiSwitch', 0.42, 0, 0, 0.92);
+        break;
+      case 'queued': this.samples?.play('queued', 0.30); break;
+      case 'research': this.samples?.play('research', 0.34); break;
+      case 'dock': this.samples?.play('dock', 0.30); break;
+      case 'deny': this.samples?.play('uiError', 0.34); break;
+      default: this.samples?.play('uiClick', 0.26); break;
+    }
+  };
+
   private onFire = (p: GameEvents['fire']): void => {
     this.push(EV_FIRE, weaponCode(p.kind), p.x, p.y, p.z, p.scale, false, CLUSTER_FIRE);
     this.heat += 0.02;
@@ -783,6 +914,11 @@ export class Audio {
       this.scanT = 0;
     }
     this.updateAmbient(now);
+    this.updateEngines(world);
+    // The director gets the SMOOTHED intensity, not the raw heat: it has its own
+    // hysteresis on top, but feeding it a per-frame spike would make that work
+    // harder than it should have to.
+    this.music?.update(dt, this.intensity);
   }
 
   /** Copy the camera basis into the WebAudio listener. */
@@ -797,6 +933,7 @@ export class Audio {
     const px = e[12], py = e[13], pz = e[14];
     this.lx = px; this.ly = py; this.lz = pz;
     this.lfx = fx; this.lfy = fy; this.lfz = fz;
+    this.lrx = e[0]; this.lry = e[1]; this.lrz = e[2];
 
     const L = ctx.listener;
     if (L.positionX) {
@@ -864,6 +1001,101 @@ export class Audio {
     const near = dist === Infinity ? 0 : clamp(1 - dist / 2600, 0, 1);
     const kn = 1 - Math.exp(-dt / 0.6);
     this.capitalNear += (near - this.capitalNear) * kn;
+
+    this.scanEngines(world);
+  }
+
+  /**
+   * Reassign the engine bed to the nearest moving hulls.
+   *
+   * Runs on the world scan, not per frame, because reassigning a loop is the
+   * one thing in this module that is genuinely expensive — a new buffer source
+   * and four nodes — and a drive that changes owner ten times a second is a
+   * stutter, not an engine. Between scans the existing loops are just re-aimed.
+   */
+  private scanEngines(world: World): void {
+    const bank = this.samples;
+    if (!bank) return;
+
+    // Pick candidates: moving, undocked, in range. Ranked by how loud they
+    // would be, which is throttle over distance rather than distance alone —
+    // a mothership burning at 5 km outranks an idling scout at 500 m.
+    _engCand.length = 0;
+    const sh = world.ships;
+    for (let i = 0; i < sh.count; i++) {
+      const s = sh.items[i];
+      if (!s.alive || s.dockedIn >= 0) continue;
+      if (s.throttle < ENGINE_MIN_THROTTLE) continue;
+      const dx = s.pos.x - this.lx, dy = s.pos.y - this.ly, dz = s.pos.z - this.lz;
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (d > ENGINE_MAX_DIST) continue;
+      _engCand.push({ id: s.id, d, score: s.throttle / (1 + d / 900) });
+    }
+    _engCand.sort(byScore);
+    if (_engCand.length > ENGINE_VOICES) _engCand.length = ENGINE_VOICES;
+
+    // Retire voices whose ship is no longer in the running.
+    for (let i = this.engines.length - 1; i >= 0; i--) {
+      const e = this.engines[i];
+      if (!_engCand.some((c: EngCand) => c.id === e.id)) {
+        e.loop.stop();
+        this.engines.splice(i, 1);
+      }
+    }
+    // Claim voices for newcomers.
+    for (const c of _engCand) {
+      if (this.engines.some((e) => e.id === c.id)) continue;
+      if (this.engines.length >= ENGINE_VOICES) break;
+      const s = world.ship(c.id);
+      if (!s) continue;
+      const size = SHIP_SPECS[s.cls].size;
+      const band = size === HullSize.SuperCapital || size === HullSize.Capital
+        ? 'engineLarge'
+        : size === HullSize.Frigate || size === HullSize.Corvette || size === HullSize.Utility
+          ? 'engineMedium'
+          : 'engineSmall';
+      const loop = bank.loop(band, 0.9 + Math.random() * 0.2);
+      if (loop) this.engines.push({ id: c.id, loop, band });
+    }
+  }
+
+  /** Re-aim every live engine voice at its ship. Cheap; runs every frame. */
+  private updateEngines(world: World): void {
+    // Falloff reference: the range to the closest drive being tracked. Whatever
+    // the player is looking at is audible, and everything further away sits
+    // behind it in the mix — which is what "follows the camera" means here.
+    let ref = 900;
+    for (let i = 0; i < this.engines.length; i++) {
+      const s = world.ship(this.engines[i].id);
+      if (!s) continue;
+      const dx = s.pos.x - this.lx, dy = s.pos.y - this.ly, dz = s.pos.z - this.lz;
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (i === 0 || d < ref) ref = d;
+    }
+    ref = Math.max(400, ref);
+
+    for (let i = this.engines.length - 1; i >= 0; i--) {
+      const e = this.engines[i];
+      const s = world.ship(e.id);
+      if (!s || !s.alive || s.dockedIn >= 0) {
+        e.loop.stop();
+        this.engines.splice(i, 1);
+        continue;
+      }
+      const dx = s.pos.x - this.lx, dy = s.pos.y - this.ly, dz = s.pos.z - this.lz;
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+      // A big drive is louder and pitched lower than a small one, and throttle
+      // moves both — which is the cue that says "that ship just burned".
+      const heavy = e.band === 'engineLarge' ? 1.7 : e.band === 'engineMedium' ? 1.15 : 0.8;
+      const thr = s.throttle < 0 ? 0 : s.throttle > 1 ? 1 : s.throttle;
+      e.loop.set(
+        0.16 * heavy * (0.35 + 0.65 * thr),
+        d,
+        ref,
+        this.panOf(s.pos.x, s.pos.y, s.pos.z, d),
+        (e.band === 'engineLarge' ? 0.72 : 0.92) + 0.28 * thr,
+      );
+    }
   }
 
   /** Push the smoothed ambience state onto the graph. */
@@ -871,14 +1103,21 @@ export class Audio {
     const i = this.intensity;
     if (this.droneGain) {
       // Base bed plus a lift while fighting; the drone is the floor of the mix.
-      this.droneGain.gain.setTargetAtTime(0.16 + 0.14 * i, now, 0.8);
+      // Pulled well down now that a real score sits on this bus. The synth bed
+      // is no longer the music; it is the sub floor UNDER the music, which is
+      // the one thing a streamed stereo track cannot supply at battlespace
+      // scale. At the old 0.16-0.30 it fought the recording for the same
+      // register and the two together were the reported "mixed bag".
+      this.droneGain.gain.setTargetAtTime(0.045 + 0.05 * i, now, 0.8);
     }
     if (this.droneFilter) {
       // Cutoff opens with combat: calm = felt-not-heard, battle = a growl.
       this.droneFilter.frequency.setTargetAtTime(110 + 1250 * i * i, now, 0.9);
     }
     if (this.swellGain) {
-      this.swellGain.gain.setTargetAtTime(0.10 * i * i, now, 1.1);
+      // Likewise: the combat playlist now carries the escalation, so the swell
+      // is a reinforcement rather than the whole gesture.
+      this.swellGain.gain.setTargetAtTime(0.04 * i * i, now, 1.1);
     }
     if (this.rumbleGain) {
       this.rumbleGain.gain.setTargetAtTime(0.34 * this.capitalNear, now, 0.35);
@@ -1025,12 +1264,36 @@ export class Audio {
     hold(v.send.gain, t, send);
   }
 
+  /**
+   * Stereo position of a world point, -1..+1.
+   *
+   * The synth path spatialises through a PannerNode with the full listener
+   * orientation; the sample path uses a StereoPannerNode, which has no notion of
+   * a listener, so the azimuth is projected here against the camera's right
+   * axis. Normalised by distance so a point directly overhead reads as centre
+   * rather than as whichever side rounding put it on.
+   */
+  private panOf(x: number, y: number, z: number, dist: number): number {
+    if (dist < 1) return 0;
+    const dx = x - this.lx, dy = y - this.ly, dz = z - this.lz;
+    const r = (dx * this.lrx + dy * this.lry + dz * this.lrz) / dist;
+    return r < -1 ? -1 : r > 1 ? 1 : r;
+  }
+
   // --- weapons -------------------------------------------------------------
 
   private playFire(a: Agg, t: number, now: number, dist: number, att: number, stack: number): void {
     const base = fireGain(a.code) * clamp(a.mag > 0 ? a.mag : 1, 0.4, 3);
     const amp = base * att * stack;
     if (amp < AUDIBLE_FLOOR) return;
+    // Recorded transient under the synth body. Weapon code 4 is the ion lance
+    // and 6 the torpedo — the two heavy mounts — so they take the large report;
+    // 2 (mass driver) keeps the retro crack, everything else the small one.
+    this.samples?.play(
+      a.code === 4 || a.code === 6 ? 'laserLarge' : a.code === 2 ? 'laserRetro' : 'laserSmall',
+      amp * 0.55, dist, this.panOf(a.x, a.y, a.z, dist),
+      0.86 + this.rng.sign() * 0.10,
+    );
     const v = this.alloc(amp, now);
     if (!v) return;
     const j = 1 + this.rng.sign() * 0.06; // one-shot pitch jitter
@@ -1152,6 +1415,12 @@ export class Audio {
   private playHit(a: Agg, t: number, now: number, dist: number, att: number, stack: number): void {
     const amp = 0.26 * clamp(a.mag > 0 ? a.mag : 1, 0.4, 3) * att * stack;
     if (amp < AUDIBLE_FLOOR) return;
+    // `a.flag` is a shield hit; the rest are hull strikes.
+    this.samples?.play(
+      a.flag ? 'shield' : 'hitMetal',
+      amp * 0.8, dist, this.panOf(a.x, a.y, a.z, dist),
+      0.9 + this.rng.sign() * 0.14,
+    );
     const v = this.alloc(amp, now);
     if (!v) return;
     const j = 1 + this.rng.sign() * 0.12;
@@ -1208,6 +1477,11 @@ export class Audio {
     const size = clamp(radius / 70, 0.45, 2.2); // loudness / length scalar
     const amp = clamp(0.62 * size, 0.2, 1.25) * att;
     if (amp < AUDIBLE_FLOOR) return;
+    // Two samples on a capital kill: the crunch carries the debris, the low
+    // frequency layer carries the mass. A fighter only gets the crunch.
+    const pan = this.panOf(a.x, a.y, a.z, dist);
+    this.samples?.play('explosion', amp * 0.85, dist, pan, clamp(k, 0.55, 1.4));
+    if (size > 1.1) this.samples?.play('explosionDeep', amp * 0.7, dist, pan, 1);
 
     const v = this.alloc(amp * 2, now); // deaths outrank chatter when stealing
     if (!v) return;
@@ -1255,6 +1529,7 @@ export class Audio {
     if (now < this.nextBuilt) return;
     this.nextBuilt = now + 0.22;
     const amp = 0.2;
+    this.samples?.play('built', amp * 1.1);
     const v = this.alloc(amp * 3, now); // UI cues must not be stolen easily
     if (!v) return;
     v.begin(t, 0.42, amp, amp * 3);
@@ -1274,6 +1549,7 @@ export class Audio {
     // Deliveries happen far from the camera constantly, so the distance curve
     // is flattened — this is a soft economy confirmation, not a world sound.
     const amp = 0.14 * clamp(att * 2.2, 0.3, 1);
+    this.samples?.play('uiConfirm', amp * 1.2);
     const v = this.alloc(amp * 2, now);
     if (!v) return;
     v.begin(t, 0.4, amp, amp * 2);
@@ -1291,6 +1567,7 @@ export class Audio {
     if (now < this.nextNotice) return;
     this.nextNotice = now + 0.15;
     const amp = a.code === 2 ? 0.3 : a.code === 1 ? 0.22 : 0.16;
+    this.samples?.play(a.code === 2 ? 'uiError' : a.code === 1 ? 'uiSwitch' : 'notice', amp * 1.1);
     const v = this.alloc(amp * 4, now); // alerts win every steal contest
     if (!v) return;
 
