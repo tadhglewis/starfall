@@ -4,15 +4,15 @@
  * One module, because these now appear in two places — the status strip and the
  * credits tab — and a second copy of a URL is a second thing to forget.
  *
- * `AUTHOR_GITHUB` is deliberately empty until the repository is public. Every
- * consumer skips a blank entry, so filling it in is a one-line change and there
- * is never a dead link in the meantime.
+ * `AUTHOR_GITHUB` was deliberately empty until the repository was public. Every
+ * consumer skips a blank entry, so turning the icon on was the one-line change
+ * it was designed to be.
  */
 
 export const AUTHOR_NAME = 'Mike Luan';
 export const AUTHOR_HANDLE = '@mikeluan123';
 export const AUTHOR_X = 'https://x.com/mikeluan123';
-export const AUTHOR_GITHUB = '';
+export const AUTHOR_GITHUB = 'https://github.com/e01-ai/starfall';
 
 /** 24x24 marks, filled with `currentColor` so they inherit the UI palette. */
 export const ICON_X = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'

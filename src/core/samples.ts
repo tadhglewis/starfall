@@ -10,7 +10,9 @@
  * replacement for it: the synth keeps supplying the body and the spatialisation
  * budget, the sample supplies the attack and the texture.
  *
- * Every file here is CC0. Sources in `CREDITS.md`.
+ * Every file here is CC0. The sources are in `SFX_PACKS` below, which is also
+ * what the in-game credits screen renders from — there is no separate document
+ * to keep in step.
  *
  * GRAPH. One shared chain per one-shot, built and thrown away per play:
  *

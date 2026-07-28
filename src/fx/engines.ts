@@ -604,12 +604,22 @@ void main() {
   // -- density --------------------------------------------------------------
   // Gaussians only: value AND gradient go to zero, so the plume dissolves into
   // the background instead of terminating on an edge.
-  float shell = exp(-rho * rho * 2.4);
-  float core = exp(-rho * rho * 13.0);
+  // ROUND 3: "the stretching of flames is no good ... flames with ion detail."
+  //
+  // The column was three wide Gaussians stacked on a long axial falloff, then
+  // convolved with a bloom whose gate sat just above white. The result had no
+  // EDGE anywhere in it: a plume is a jet under pressure, and a jet has a
+  // boundary. The lobes are tightened so the gas has a rim, and the shock train
+  // below is given the authority to be the thing you actually read.
+  float shell = exp(-rho * rho * 3.6);
+  float core = exp(-rho * rho * 19.0);
   // Intermediate width, used by the shock cells so the banding is a DISC across
   // the column rather than a hairline on the axis nobody can see.
-  float cell = exp(-rho * rho * 4.2);
-  float axial = pow(max(1.0 - v, 0.0), 1.10);
+  float cell = exp(-rho * rho * 5.0);
+  // Steeper: the old 1.10 held the column near full brightness for most of its
+  // length, which is what made it read as a stretched smear rather than as
+  // exhaust cooling as it expands.
+  float axial = pow(max(1.0 - v, 0.0), 1.55);
   float throat = exp(-v * 7.5);
 
   // -- the mouth ------------------------------------------------------------
@@ -637,24 +647,30 @@ void main() {
   // envelope decays over the first third instead of the whole column.
   float bands = uBands * (0.85 + 0.45 * vMass);
   float ph = pow(v, 0.72) * bands;
-  float band = pow(0.5 + 0.5 * sin(ph * 6.2831853 + vSeed * 23.0), 3.0);
+  // Sharper cells. At exponent 3 each shock is a broad hump and the train reads
+  // as ripple; at 5 it is a stack of discrete discs, which is what a real
+  // underexpanded nozzle shows and what "ion detail" means here.
+  float band = pow(0.5 + 0.5 * sin(ph * 6.2831853 + vSeed * 23.0), 5.0);
   // The envelope has to bite early: cells that survive the whole column turn the
   // plume into a chain of beads, which is a different failure from the lightsaber
   // but no more convincing. exp(-4.6 v) leaves them countable through the first
   // third and gone by two thirds.
-  float diamonds = band * exp(-v * 4.6) * cell * (0.28 + 0.72 * vThr);
+  // The envelope decays more slowly (4.6 -> 3.0) so the cells survive into the
+  // middle third instead of dying inside the first, and the gain is up: this is
+  // now the structure carrying the plume, not a garnish on it.
+  float diamonds = band * exp(-v * 3.0) * cell * (0.34 + 0.66 * vThr);
 
   // Periodic density banding: the same shock train also modulates the COLUMN,
   // not just its brightness, so the silhouette pulses in and out along its
   // length and the plume reads as gas under pressure rather than a light blade.
-  float pinch = 1.0 - 0.11 * band * exp(-v * 2.2);
+  float pinch = 1.0 - 0.19 * band * exp(-v * 1.8);
 
   // The continuous body carries the plume; the cells are structure ON it, not a
   // replacement for it — hence the body gain going up as the diamond gain comes
   // back down from the first pass at this fix.
-  float dens = (shell * 0.60 + core * 0.70) * axial * pinch
+  float dens = (shell * 0.46 + core * 0.78) * axial * pinch
              + core * throat * 1.10
-             + diamonds * 1.6;
+             + diamonds * 2.6;
   // Belt and braces: fade the last fifth of the quad's width to zero as well,
   // so even a numerically odd frame cannot show the polygon.
   dens *= vFade * mouth * (1.0 - smoothstep(0.80, 1.0, abs(u) / envRow));

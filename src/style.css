@@ -180,6 +180,15 @@ body {
    3. Boot screen
    --------------------------------------------------------------------------- */
 
+/* ---------------------------------------------------------------------------
+   Boot / splash
+   ---------------------------------------------------------------------------
+   Everything here is CSS. The splash has to be on screen before the WebGL
+   context exists, so it cannot borrow the sky, the planet or any texture the
+   renderer bakes — and it should still look like the same game. Three drifting
+   star layers, a planet limb, a scan overlay and a plate with the wordmark.
+   --------------------------------------------------------------------------- */
+
 #boot {
   position: fixed;
   inset: 0;
@@ -188,15 +197,13 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: var(--s3);
+  overflow: hidden;
   background:
-    radial-gradient(120% 90% at 50% 46%, rgba(18, 34, 54, 0.55) 0%, rgba(3, 5, 10, 0.98) 70%),
+    radial-gradient(130% 100% at 50% 120%, rgba(24, 52, 84, 0.55) 0%, rgba(3, 6, 12, 0.99) 62%),
     var(--ui-bg-solid);
   transition: opacity 0.75s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s linear 0.75s;
 }
 
-/* `.gone` is what src/main.ts sets; `.done` is the HUD's own belt-and-braces
-   fallback in case the HUD comes up without the boot sequence. */
 #boot.done,
 #boot.gone {
   opacity: 0;
@@ -204,23 +211,191 @@ body {
   pointer-events: none;
 }
 
-.boot-mark {
-  font-size: clamp(34px, 5.2vw, 130px);
+.boot-sky {
+  position: absolute;
+  inset: -10%;
+  pointer-events: none;
+}
+
+/* Stars as repeating radial gradients: three tile sizes drifting at three
+   speeds is parallax, and parallax is what stops a starfield reading as
+   wallpaper. A real particle field would need JS running during the exact
+   frames the main thread is busy baking geometry. */
+.boot-stars {
+  position: absolute;
+  inset: 0;
+  background-repeat: repeat;
+  will-change: transform;
+}
+
+.boot-stars.s1 {
+  background-image:
+    radial-gradient(1.4px 1.4px at 20px 30px, rgba(255, 255, 255, 0.95), transparent),
+    radial-gradient(1.2px 1.2px at 130px 80px, rgba(200, 230, 255, 0.8), transparent),
+    radial-gradient(1.6px 1.6px at 210px 160px, rgba(255, 245, 230, 0.9), transparent);
+  background-size: 260px 220px;
+  animation: sf-boot-drift 90s linear infinite;
+}
+
+.boot-stars.s2 {
+  background-image:
+    radial-gradient(1px 1px at 60px 20px, rgba(190, 220, 255, 0.7), transparent),
+    radial-gradient(1px 1px at 180px 120px, rgba(255, 255, 255, 0.6), transparent);
+  background-size: 200px 170px;
+  opacity: 0.75;
+  animation: sf-boot-drift 150s linear infinite reverse;
+}
+
+.boot-stars.s3 {
+  background-image:
+    radial-gradient(0.8px 0.8px at 40px 90px, rgba(255, 255, 255, 0.45), transparent),
+    radial-gradient(0.8px 0.8px at 150px 40px, rgba(170, 210, 255, 0.4), transparent);
+  background-size: 150px 130px;
+  opacity: 0.55;
+  animation: sf-boot-drift 240s linear infinite;
+}
+
+/* The planet limb. One enormous soft-edged disc rising from below with a bright
+   rim — the single most recognisable thing about a Homeworld frame, and the
+   reason the composition has a horizon at all. */
+.boot-limb {
+  position: absolute;
+  left: 50%;
+  bottom: -128vw;
+  width: 190vw;
+  height: 190vw;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 50% 12%, rgba(120, 180, 235, 0.30) 0%, rgba(18, 40, 68, 0.55) 34%, rgba(4, 9, 17, 0.9) 62%);
+  box-shadow:
+    0 0 clamp(60px, 9vw, 200px) rgba(120, 190, 255, 0.22),
+    inset 0 clamp(4px, 0.5vw, 10px) clamp(30px, 4vw, 90px) rgba(150, 210, 255, 0.30);
+  animation: sf-boot-rise 2.4s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.boot-scan {
+  position: absolute;
+  inset: 0;
+  opacity: 0.35;
+  background: repeating-linear-gradient(
+    180deg,
+    rgba(140, 200, 240, 0.05) 0px,
+    rgba(140, 200, 240, 0.05) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
+.boot-plate {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s2);
+  padding: clamp(20px, 3vw, 54px) clamp(28px, 5vw, 96px);
+  text-align: center;
+}
+
+/* Chamfered frame, drawn as a border on a clip-path so it matches the panel
+   primitive the rest of the interface uses. */
+.boot-plate::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--ui-line);
+  clip-path: polygon(
+    0 0, calc(100% - var(--cut)) 0, 100% var(--cut),
+    100% 100%, var(--cut) 100%, 0 calc(100% - var(--cut))
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  padding: var(--hair);
+  opacity: 0.55;
+  animation: sf-boot-fade 2.2s ease 0.5s both;
+}
+
+.boot-eyebrow {
+  font-family: var(--font);
+  font-size: var(--f-xs);
   font-weight: 600;
+  letter-spacing: 0.5em;
+  text-indent: 0.5em;
+  text-transform: uppercase;
+  color: var(--ui-res);
+  opacity: 0.7;
+  animation: sf-boot-fade 1.6s ease 0.15s both;
+}
+
+.boot-mark {
+  font-size: clamp(38px, 6vw, 148px);
+  font-weight: 700;
+  line-height: 1;
   letter-spacing: clamp(10px, 1.5vw, 42px);
   /* Optical centring: the tracking adds a trailing gap on the last glyph. */
   text-indent: clamp(10px, 1.5vw, 42px);
   color: var(--ui-text);
-  text-shadow: 0 0 clamp(20px, 2vw, 60px) rgba(95, 208, 255, 0.35);
-  animation: sf-boot-in 1.6s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  text-shadow:
+    0 0 clamp(14px, 1.2vw, 34px) rgba(95, 208, 255, 0.45),
+    0 0 clamp(50px, 5vw, 150px) rgba(60, 150, 220, 0.30);
+  animation: sf-boot-in 1.8s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+/* A rule that draws itself outward from the centre under the wordmark. */
+.boot-rule {
+  width: min(70vw, 620px);
+  height: var(--hair);
+  background: linear-gradient(90deg, transparent, var(--ui-line), transparent);
+  position: relative;
+}
+
+.boot-rule > i {
+  position: absolute;
+  left: 50%;
+  top: -1px;
+  width: 0;
+  height: 3px;
+  transform: translateX(-50%);
+  background: linear-gradient(90deg, transparent, var(--ui-line-bright), transparent);
+  animation: sf-boot-rule 2.2s cubic-bezier(0.2, 0.8, 0.2, 1) 0.35s both;
+}
+
+.boot-tagline {
+  font-family: var(--font);
+  font-size: var(--f-sm);
+  letter-spacing: 0.34em;
+  text-indent: 0.34em;
+  text-transform: uppercase;
+  color: var(--ui-dim);
+  animation: sf-boot-fade 1.8s ease 0.7s both;
+}
+
+.boot-tribute {
+  font-family: var(--font);
+  font-size: var(--f-xs);
+  letter-spacing: 0.2em;
+  color: var(--ui-dim);
+  opacity: 0.75;
+  animation: sf-boot-fade 1.8s ease 0.95s both;
+}
+
+.boot-tribute b {
+  color: var(--ui-res);
+  font-weight: 600;
+  letter-spacing: 0.26em;
 }
 
 .boot-bar {
   position: relative;
-  width: clamp(180px, 20vw, 520px);
-  height: var(--hair);
-  background: var(--ui-line);
+  width: clamp(180px, 22vw, 520px);
+  height: 2px;
+  margin-top: var(--s3);
+  background: rgba(130, 190, 235, 0.16);
   overflow: hidden;
+  animation: sf-boot-fade 1.4s ease 1.15s both;
 }
 
 /* Determinate fill — `src/main.ts` writes `width` as assets bake. The inner
@@ -234,6 +409,7 @@ body {
   width: 0%;
   overflow: hidden;
   background: linear-gradient(90deg, var(--ui-line), var(--ui-line-bright));
+  box-shadow: 0 0 12px rgba(95, 208, 255, 0.55);
   transition: width 0.35s cubic-bezier(0.3, 0, 0.2, 1);
 }
 
@@ -251,6 +427,46 @@ body {
   letter-spacing: 0.28em;
   text-transform: uppercase;
   color: var(--ui-dim);
+  animation: sf-boot-fade 1.4s ease 1.3s both;
+}
+
+.boot-by {
+  position: absolute;
+  bottom: clamp(16px, 3vh, 48px);
+  font-family: var(--font);
+  font-size: var(--f-xs);
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  color: var(--ui-dim);
+  opacity: 0.5;
+  animation: sf-boot-fade 2s ease 1.5s both;
+}
+
+@keyframes sf-boot-drift {
+  from { transform: translate3d(0, 0, 0); }
+  to   { transform: translate3d(-260px, -220px, 0); }
+}
+
+@keyframes sf-boot-rise {
+  from { opacity: 0; transform: translateX(-50%) translateY(9vw); }
+  to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+@keyframes sf-boot-fade {
+  from { opacity: 0; transform: translateY(6px); }
+}
+
+@keyframes sf-boot-rule {
+  from { width: 0; opacity: 0; }
+  to   { width: min(70vw, 620px); opacity: 1; }
+}
+
+/* Respect a stated preference: the drift and the rise are decoration, and on a
+   loading screen decoration is exactly what a motion-sensitive user wants gone. */
+@media (prefers-reduced-motion: reduce) {
+  .boot-stars,
+  .boot-limb,
+  .boot-bar > i::after { animation: none; }
 }
 
 @keyframes sf-boot-in {
@@ -2022,3 +2238,64 @@ body {
   color: var(--ui-text);
   font-style: italic;
 }
+
+/* Backlink in the splash byline. */
+.boot-link {
+  color: var(--ui-res);
+  text-decoration: none;
+  opacity: 0.85;
+  transition: opacity 110ms ease;
+}
+
+.boot-link:hover { opacity: 1; text-decoration: underline; }
+
+/* ---------------------------------------------------------------------------
+   No-JavaScript / crawler fallback
+   ---------------------------------------------------------------------------
+   The game is a single canvas, so without this the page is empty to anything
+   that does not run WebGL. It is styled properly rather than left as raw
+   markup: a reader who lands here with scripting off is a reader, not an error.
+   --------------------------------------------------------------------------- */
+
+#fallback {
+  position: relative;
+  z-index: 950;
+  max-width: 68ch;
+  margin: 0 auto;
+  padding: clamp(28px, 6vh, 96px) var(--s4) 12vh;
+  color: var(--ui-text);
+  font-family: var(--font);
+  font-size: var(--f-sm);
+  line-height: 1.65;
+}
+
+#fallback h1 {
+  margin: 0 0 var(--s2);
+  font-size: clamp(30px, 5vw, 68px);
+  font-weight: 700;
+  letter-spacing: 0.24em;
+  text-indent: 0.24em;
+}
+
+#fallback h2 {
+  margin: var(--s4) 0 var(--s2);
+  font-size: var(--f-xs);
+  font-weight: 700;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  color: var(--ui-res);
+}
+
+#fallback .lede { color: var(--ui-dim); font-size: var(--f-md); }
+#fallback p { margin: 0 0 var(--s2); color: var(--ui-dim); }
+#fallback li { color: var(--ui-dim); margin-bottom: 4px; }
+#fallback strong { color: var(--ui-text); }
+
+#fallback blockquote {
+  margin: 0 0 var(--s3);
+  padding-left: var(--s3);
+  border-left: 2px solid var(--ui-line);
+  font-style: italic;
+}
+
+#fallback a { color: var(--ui-res); }

@@ -704,9 +704,17 @@ void main() {
   // The white filament is narrowed from sigma 0.14 to 0.11 core half-widths
   // (~1 px of a 6 px bolt): round 2 measured 99.6% of bright weapon pixels at
   // chroma < 0.10, i.e. the white lobe was eating the coloured one.
-  float core   = exp(-d * d * 42.0);
-  float sheath = exp(-d * d * 2.4);
-  float bloom  = exp(-d * d * 0.42);
+  // ROUND 3: "laser beams should be sharp and straight, tracers sharp."
+  //
+  // A tracer is a hard round travelling fast; it should read as a RULE with a
+  // hot centre, not as a glow with a bright bit inside. The wide lobe was
+  // reaching 2.6 core half-widths at meaningful amplitude and, with the bloom
+  // gate previously sitting just above white, it then got blurred again in
+  // screen space. All three lobes tighten and the widest loses most of its
+  // weight below.
+  float core   = exp(-d * d * 70.0);
+  float sheath = exp(-d * d * 4.2);
+  float bloom  = exp(-d * d * 0.95);
 
   // LONGITUDINAL profile. The ENTIRE brightness gradient lives here, never in
   // the width: nose 1.0 falling to 0.25 at the tail, then a hard cut ~1.2 core
@@ -722,8 +730,8 @@ void main() {
   // The head is hotter than the body but must not balloon into a comet: the
   // reference tracers are near-constant-width lines with a bright nose, so the
   // tip only lifts the CORE, and barely touches the sheath.
-  vec3 c = vec3(core * (0.55 + 0.65 * tip)) * vInf.x
-         + vCol.rgb * (sheath * 1.30 + bloom * 0.22 + tip * sheath * 0.30);
+  vec3 c = vec3(core * (0.62 + 0.70 * tip)) * vInf.x
+         + vCol.rgb * (sheath * 1.34 + bloom * 0.09 + tip * sheath * 0.30);
   c *= lon * vCol.a;
 
   // Kill the glow before it can reach the quad edge and show a seam.
@@ -911,8 +919,11 @@ void main() {
   //    spatial frequencies tied to real length so a 4 km lance is not a 40 m one
   //    stretched. Amplitudes are in core half-widths.
   float sMetres = t * len;
-  float rip = sin(sMetres * 0.055 - uTime * 26.0 + seed * 39.0) * 0.30
-            + sin(sMetres * 0.017 + uTime * 11.0 + seed * 17.0) * 0.19;
+  // The ripple was +-0.49 core half-widths, i.e. the beam visibly snaked. A
+  // lance is a straight line that SHIMMERS; it does not wander. Amplitudes cut
+  // to a third, so the motion is in the brightness and the edge, not the axis.
+  float rip = sin(sMetres * 0.055 - uTime * 26.0 + seed * 39.0) * 0.10
+            + sin(sMetres * 0.017 + uTime * 11.0 + seed * 17.0) * 0.06;
   float xr = x + rip * uDetail;
 
   // -- noise-modulated flicker: broadband along the beam, never fully dark.
@@ -924,7 +935,7 @@ void main() {
 
   // -- the sheath itself breathes in WIDTH, not just brightness, so the lance
   //    has a ragged, unstable edge instead of a printed constant-width bar.
-  float wob = 1.0 + 0.32 * (sf_noise(vec3(t * 5.0, uTime * 6.0, seed * 51.0)) - 0.5) * uDetail;
+  float wob = 1.0 + 0.16 * (sf_noise(vec3(t * 5.0, uTime * 6.0, seed * 51.0)) - 0.5) * uDetail;
 
   // -- surges racing down the beam toward the target
   float ph = fract(t * 1.6 - uTime * 1.15 + seed);
@@ -935,10 +946,15 @@ void main() {
   //    reaches the full 5.4 core half-widths of the quad. The reference beam in
   //    verify/ref/hw244160_2.jpg is a ~60 px white bar sitting inside a ~400 px
   //    wash of its own colour; without the outer lobe an ion lance is a decal.
-  float core  = exp(-xr * xr * 16.0);
-  float inner = exp(-xr * xr * 1.7 / (wob * wob));
-  float glow  = exp(-xr * xr * 0.26);
-  float wash  = exp(-xr * xr * 0.045);
+  // Same argument as the tracer, and more so: an ion lance is the straightest
+  // thing in the game and it was wearing a 5.4-half-width atmospheric wash that
+  // made it a stripe of fog with a line in it. In vacuum there is nothing for a
+  // beam to scatter off, so the wash was never physical either — it was there to
+  // make the beam feel big, and length and a hard core do that better.
+  float core  = exp(-xr * xr * 30.0);
+  float inner = exp(-xr * xr * 3.0 / (wob * wob));
+  float glow  = exp(-xr * xr * 0.60);
+  float wash  = exp(-xr * xr * 0.14);
 
   // -- taper: the strike end stays hot, the muzzle end blends into the flare
   float ends = smoothstep(0.0, 0.03, t) * (0.72 + 0.28 * smoothstep(0.0, 0.4, t));
@@ -949,8 +965,8 @@ void main() {
   // are raised over round 2 because the frame's exposure is coming down at the
   // same time: an additive effect is a CONTRAST budget, so the beam has to hold
   // 3-4x the sky it is drawn on (measured reference ratio, hw244160_3: 3.92x).
-  vec3 c = vec3(core * core) * (3.4 + surge * 3.0)
-         + vCol.rgb * (inner * 2.60 + glow * 0.90 + wash * 0.30 + surge * inner * 1.3);
+  vec3 c = vec3(core * core) * (3.8 + surge * 3.0)
+         + vCol.rgb * (inner * 2.70 + glow * 0.55 + wash * 0.10 + surge * inner * 1.3);
   c *= vInf.x * flick * ends;
 
   // Kill the glow before the quad edge so no seam is ever visible.

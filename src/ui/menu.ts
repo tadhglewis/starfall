@@ -219,6 +219,16 @@ export class Menu {
       this.link(li, p.source);
     }
 
+    el('h3', 'sf-menu-h', this.body).textContent = 'Written by';
+    const how = el('ul', 'sf-menu-credits', this.body);
+    const model = el('li', '', how);
+    el('b', '', model).textContent = 'Claude Opus 5';
+    el('span', 'sf-menu-by', model).textContent = ' — multi-agent workflow, from one prompt';
+    const prompt = el('li', '', how);
+    el('b', '', prompt).textContent = 'The prompt';
+    el('span', 'sf-menu-by', prompt).textContent = ' — adapted from Matt Shumer\u2019s one-shot AAA prompt';
+    this.link(prompt, 'https://x.com/mattshumer_', 'x.com/mattshumer_');
+
     el('h3', 'sf-menu-h', this.body).textContent = 'Built with';
     const tech = el('ul', 'sf-menu-credits', this.body);
     for (const [name, url] of [

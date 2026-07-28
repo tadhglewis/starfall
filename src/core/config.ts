@@ -64,9 +64,23 @@ export const CONFIG = {
    * little because the key light is now 2.5x stronger, so the lips that cross
    * it are hotter than they were.
    */
-  bloomThreshold: 1.06,
-  bloomStrength: 0.58,
-  bloomRadius: 0.58,
+  /**
+   * ROUND 3: "bloom too much, postprocessing gate higher."
+   *
+   * 1.06 is barely above the diffuse white point, so every drive plume, every
+   * tracer sheath and every lit window was crossing it — and once most of the
+   * bright pixels in a frame bloom, bloom stops being a highlight and becomes a
+   * soft-focus filter over the whole image. It is also what turned the drive
+   * columns into smears: the plume's own gradient was being convolved with a
+   * screen-space blur on top of its own falloff.
+   *
+   * At 1.45 the gate passes what is genuinely INCANDESCENT — nozzle throats,
+   * beam cores, detonations — and leaves lit hull plating, sheaths and windows
+   * to be drawn by the shaders that authored them.
+   */
+  bloomThreshold: 1.45,
+  bloomStrength: 0.46,
+  bloomRadius: 0.52,
   /**
    * TONE-MAP EXPOSURE. 2.0 -> 1.22, and this time the comment is the value.
    *
