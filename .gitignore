@@ -14,4 +14,5 @@ verify
 # single prompt, and that prompt is the thing worth sharing.
 *.md
 !prompt.md
+!README.md
 context/
