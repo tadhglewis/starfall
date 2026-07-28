@@ -24,6 +24,7 @@
 import { SHIP_SPECS } from '../core/registry';
 import { ALL_SHIP_CLASSES, Team, type ShipClass } from '../core/types';
 import { UI } from '../core/palette';
+import { SHIP_GLYPHS } from './hud';
 import type { World } from '../sim/world';
 
 /** How often the roster is rebuilt, in seconds. */
@@ -45,6 +46,11 @@ interface Chip {
   lastCount: number;
   lastHealth: number;
 }
+
+/** Idle chip glyph: a hollow ring with a pause bar — "these are doing nothing". */
+const IDLE_GLYPH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"'
+  + ' stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="12" r="8"/>'
+  + '<path d="M10 9 V15 M14 9 V15"/></svg>';
 
 export class FleetBar {
   private readonly root: HTMLElement;
@@ -91,9 +97,10 @@ export class FleetBar {
       if (n === 0) continue;
       const key = `c${cls}`;
       seen.add(key);
-      this.paint(key, SHIP_SPECS[cls].tag, n, hpMax > 0 ? hp / hpMax : 1, false, () => {
-        this.collectClass(world, cls);
-      });
+      this.paint(key, SHIP_SPECS[cls].tag, SHIP_GLYPHS[cls], n,
+        hpMax > 0 ? hp / hpMax : 1, false, () => {
+          this.collectClass(world, cls);
+        });
     }
 
     // --- idle ---------------------------------------------------------------
@@ -106,7 +113,7 @@ export class FleetBar {
     }
     if (idle > 0) {
       seen.add('idle');
-      this.paint('idle', 'IDLE', idle, 1, true, () => this.collectIdle(world));
+      this.paint('idle', 'IDLE', IDLE_GLYPH, idle, 1, true, () => this.collectIdle(world));
     }
 
     // --- retire chips for classes we no longer own --------------------------
@@ -119,7 +126,7 @@ export class FleetBar {
 
   /** Create or refresh one chip. `gather` fills `this.ids` when clicked. */
   private paint(
-    key: string, tag: string, count: number, health: number,
+    key: string, tag: string, glyph: string, count: number, health: number,
     alert: boolean, gather: () => void,
   ): void {
     let chip = this.chips.get(key);
@@ -127,6 +134,13 @@ export class FleetBar {
       const root = document.createElement('button');
       root.type = 'button';
       root.className = alert ? 'sf-chip is-alert' : 'sf-chip';
+      // The three-letter tag alone made every chip the same shape, so finding
+      // the bombers meant READING the strip top to bottom. A silhouette is
+      // recognised at a glance, and it is the same glyph the selection rail
+      // uses, so the two panels teach one vocabulary rather than two.
+      const icoEl = document.createElement('span');
+      icoEl.className = 'sf-chip-ico';
+      icoEl.innerHTML = glyph;
       const tagEl = document.createElement('span');
       tagEl.className = 'sf-chip-tag';
       const countEl = document.createElement('span');
@@ -135,6 +149,7 @@ export class FleetBar {
       barWrap.className = 'sf-chip-bar';
       const bar = document.createElement('i');
       barWrap.appendChild(bar);
+      root.appendChild(icoEl);
       root.appendChild(tagEl);
       root.appendChild(countEl);
       root.appendChild(barWrap);

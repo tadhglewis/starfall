@@ -627,6 +627,39 @@
   min-height: 0;
 }
 
+/* Collapsible RESEARCH header. A button, so it is keyboard reachable. */
+.sf-res-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.sf-res-head:hover .sf-section-label { color: var(--ui-line-bright, #96d7ff); }
+
+.sf-res-caret {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--ui-dim, #97b0c6);
+}
+
+/* Closed: the graph and the in-progress readout are gone entirely, so the
+   section costs one header row instead of a third of the panel. */
+.sf-research.is-closed .sf-res-scroll,
+.sf-research.is-closed .sf-res-active { display: none; }
+
+/* Open, it gets the room it needs — the panel is allowed to be taller while
+   the player is actually reading the tree. */
+.sf-build:has(.sf-research:not(.is-closed)) .sf-build-in {
+  max-height: min(calc(100vh - 2 * var(--sf-gutter)), 84vh);
+}
+
 .sf-res-scroll {
   flex: 1 1 auto;
   min-height: 0;

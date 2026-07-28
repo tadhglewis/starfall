@@ -929,14 +929,37 @@ export class BuildPanel implements UiLayer {
     this.disposers.push(() => clrBtn.removeEventListener('click', onClr));
 
     // ---- research --------------------------------------------------------
-    const resWrap = el('div', 'sf-section sf-research', this.body);
-    el('div', 'sf-section-label', resWrap).textContent = 'RESEARCH';
+    //
+    // COLLAPSIBLE, and collapsed by default. The tree is the last section in a
+    // bottom-anchored column, so it sat below the grid, the lead item, the
+    // queue and the rally controls — "tech tree GUI is super below and when
+    // build queue is there I can scroll down". Stacking a tall graph under four
+    // other sections inside a capped panel means it is the thing that gets
+    // pushed out of reach, every time. It is also the section a player opens
+    // occasionally rather than watches, which is exactly the section that
+    // should be behind a toggle.
+    const resWrap = el('div', 'sf-section sf-research is-closed', this.body);
+    const resHead = el('button', 'sf-res-head', resWrap) as HTMLButtonElement;
+    resHead.type = 'button';
+    el('span', 'sf-section-label', resHead).textContent = 'RESEARCH';
+    const caret = el('span', 'sf-res-caret', resHead);
+    caret.textContent = '▸';
     this.resActive = el('div', 'sf-res-active', resWrap);
     this.resActiveText = el('div', 'sf-res-active-text', this.resActive);
     const resBar = el('div', 'sf-res-active-bar', this.resActive);
     this.resActiveFill = el('div', 'sf-res-active-fill', resBar);
     const scroll = el('div', 'sf-res-scroll', resWrap);
     this.buildResearchGraph(scroll);
+
+    const onResToggle = (): void => {
+      const closed = resWrap.classList.toggle('is-closed');
+      caret.textContent = closed ? '▸' : '▾';
+      // Opening scrolls the tree into view, so the section the player just
+      // asked for is not opened somewhere below the fold.
+      if (!closed) resWrap.scrollIntoView({ block: 'nearest' });
+    };
+    resHead.addEventListener('click', onResToggle);
+    this.disposers.push(() => resHead.removeEventListener('click', onResToggle));
   }
 
   // -------------------------------------------------------------------------

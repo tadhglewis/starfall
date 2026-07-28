@@ -107,7 +107,13 @@ function detectQuality(): QualitySettings {
     volumetrics: true,
     ssao: true,
     antialias: 'smaa',
-    maxParticles: 120000,
+    // 120000 was set while the particle system was NOT DRAWING (see the
+    // feedback-loop note in the frame loop): the number was never once looked
+    // at on screen. With the draw restored, a battle held 67142 live additive
+    // sprites and the middle of the frame was an opaque white wash - the
+    // reported "huge spam on screen". A readable engagement is thousands, not
+    // tens of thousands; past that the sprites stop being events and become fog.
+    maxParticles: 24000,
     pixelRatio: dpr,
     lodBias: 1.35,
   };
@@ -479,18 +485,33 @@ class Game {
     this.engineFx.update(ctx, this.world);
     this.weaponFx.update(ctx, this.world);
     this.explosionFx.update(ctx, this.world);
-    // The Stage keeps a depth attachment from the previous frame; handing it to
-    // every billboard-based system each frame keeps soft particles correct
-    // across resizes and quality changes (it is null below preset 2, which
-    // degrades gracefully).
+    // SOFT DEPTH IS OFF, AND THIS IS NOT A TUNING CHOICE.
     //
-    // The engine plumes need this as much as the particles do: a plume is a
-    // camera-facing column that physically intersects the hull it is attached
-    // to, so without the depth fade the quad is hard-clipped by the geometry and
-    // draws a visible straight seam across the ship.
-    const depth = this.stage.depthTexture;
-    this.particles.setDepthTexture(depth);
-    this.engineFx.setDepthTexture?.(depth);
+    // `stage.depthTexture` is the depth ATTACHMENT of `stage.sceneTarget` — the
+    // very render target the scene is being drawn into. Sampling a texture that
+    // is attached to the currently bound framebuffer is a feedback loop, which
+    // WebGL forbids: the driver does not clamp it or return garbage, it DROPS
+    // THE ENTIRE DRAW CALL. Chrome logs
+    //
+    //   GL_INVALID_OPERATION: glDrawElementsInstanced:
+    //   Feedback loop formed between Framebuffer and active Texture
+    //
+    // once per affected draw, per frame. Every system handed this texture stops
+    // rendering completely — which is the real reason for the standing
+    // "mothership still no flame" report. The plume instances were being built
+    // correctly all along (6 nozzles, 234 m wide, 634 m long, intensity 1.55,
+    // projecting to a 200 px column right where the flame should be); the draw
+    // was simply never executed. Chasing it through the plume shader found
+    // nothing because there was nothing there to find.
+    //
+    // Turning the term off costs a seam softener with a 0.55 floor — a small
+    // effect — and buys back the drive plumes, the soft particles and a
+    // per-frame GL error. Doing it PROPERLY means giving the effects a depth
+    // COPY: either a depth prepass into its own target, or a blit after the
+    // opaque pass. Both are real work in `renderer.ts` and neither belongs in a
+    // one-line hookup here.
+    this.particles.setDepthTexture(null);
+    this.engineFx.setDepthTexture?.(null);
     this.particles.update(ctx, this.world);
     this.selectionVis.update(ctx, this.world);
 

@@ -54,6 +54,13 @@ import { slotOf } from './formations';
  */
 const BRAKE_AUTHORITY = [0.72, 0.7, 0.5, 0.6]; // Agile, Brawler, Capital, Utility
 
+/**
+ * Velocity bleed for a hull that has arrived, 1/s. Nothing else in the loop
+ * removes residual velocity from a parked ship, so without this every impulse
+ * it ever receives is kept. See the station-keeping block in `stepMovement`.
+ */
+const STATION_DAMP = 2.0;
+
 /** Roll rate limit per model, rad/s. */
 const ROLL_RATE = [3.0, 1.3, 0.35, 0.8];
 
@@ -825,7 +832,38 @@ export function stepMovement(world: World, dt: number): void {
     rollToward(s, bankTarget, model, dt);
 
     // --- separation, bounds ----------------------------------------------
-    s.vel.addScaledVector(_sep, dt);
+    //
+    // STATION KEEPING. A ship that has reached its slot has `want = 0`, but
+    // separation kept injecting velocity into it every tick with nothing
+    // damping the result. That closes a limit cycle: separation shoves the hull
+    // out past `_arriveR`, the seek wakes up and pulls it back, it coasts
+    // through the slot, separation shoves it out again. The oscillation has the
+    // period of the round trip and an amplitude of roughly `_arriveR`, which is
+    // exactly the reported "click a destination and the ships go UP and DOWN
+    // and SPREAD" — measured on a wing of eight interceptors as a +-6 m bob in
+    // Y that never settled, with the group's vertical span breathing between
+    // 14 m and 54 m indefinitely.
+    //
+    // Two changes, both only while parked:
+    //
+    //  1. Shallow separation is scaled back. It exists to stop hulls occupying
+    //     the same space, and at rest in a formation they already do not. Deep
+    //     interpenetration still gets full authority through `_sepDeep`, so two
+    //     capitals ordered onto the same point still push apart.
+    //  2. Residual velocity is damped toward zero. Without this, ANY impulse a
+    //     parked hull picks up — separation, a bounds nudge, a blast — is kept
+    //     forever, because nothing else in the loop removes it.
+    const parked = !_hasGoal || (!_noBrake && dist <= _arriveR);
+    if (parked) {
+      const authority = 0.22 + 0.78 * clamp(_sepDeep * 3, 0, 1);
+      s.vel.addScaledVector(_sep, dt * authority);
+      // ~86% of the residual bled off per second. Fast enough to settle inside
+      // a second, slow enough that it reads as a hull easing to a stop.
+      const damp = Math.exp(-STATION_DAMP * dt);
+      s.vel.multiplyScalar(damp);
+    } else {
+      s.vel.addScaledVector(_sep, dt);
+    }
     applyBounds(s, sp, dt);
 
     // --- clamp + integrate ------------------------------------------------

@@ -1497,13 +1497,26 @@ export class TacticalCamera implements CameraRig {
    * always issue an order instead of silently dropping the click.
    */
   rayPlaneY(ray: PickRay, planeY: number, out: Vector3): boolean {
+    const f = this.distance;
+    // The acceptance window is the ORBIT DISTANCE, not `CONFIG.camFar`.
+    //
+    // A click near the horizon produces a ray that is nearly parallel to the
+    // tactical plane, so `t` runs to hundreds of kilometres — and camFar is
+    // 4e7, so it was accepted. The fleet then took a move order to a point
+    // most of a map away, which is the "movement path computation is wrong,
+    // randomly" report: the maths is exact, it is the DOMAIN that was wrong.
+    // Nothing a player points at is eight orbit-radii past what they are
+    // looking at.
     const t = Math.abs(ray.dy) > 1e-7 ? (planeY - ray.oy) / ray.dy : -1;
-    if (t > 0 && t < CONFIG.camFar) {
+    if (t > 0 && t < f * 8) {
       out.set(ray.ox + ray.dx * t, planeY, ray.oz + ray.dz * t);
       return true;
     }
-    const f = this.distance;
-    out.set(ray.ox + ray.dx * f, ray.oy + ray.dy * f, ray.oz + ray.dz * f);
+    // Fallback: the point straight ahead at orbit range, dropped ONTO the
+    // plane. The old fallback returned a free 3D point at `oy + dy * f`, so a
+    // click above the horizon ordered the fleet to climb to an altitude the
+    // player never chose and could not see.
+    out.set(ray.ox + ray.dx * f, planeY, ray.oz + ray.dz * f);
     return false;
   }
 }

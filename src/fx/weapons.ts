@@ -1950,8 +1950,12 @@ export class WeaponFx implements RenderSystem {
           look.core * 0.35, 1.1, MIN_ANGLE * look.widthAng, look.minLen);
 
         // Ionised motes shed from the containment field.
-        if (this.quality.preset >= 2 && this.rng.next() < dt * 26) {
-          this.particles.burst(px, py, pz, 2, 'ionMotes', rad * 0.35, cr, cg, cb);
+        // Ambient motes are PER LIVE BOLT: at 26 Hz x 2 with a 1.2-2.8 s life
+        // each plasma round carried roughly fifty of them, and a hundred rounds
+        // in the air made five thousand ambient sprites nobody asked for. They
+        // are seasoning on a bolt that already has a head and a wake.
+        if (this.quality.preset >= 2 && this.rng.next() < dt * 5) {
+          this.particles.burst(px, py, pz, 1, 'ionMotes', rad * 0.35, cr, cg, cb);
         }
         continue;
       }

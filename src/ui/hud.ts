@@ -379,8 +379,13 @@ const GROUP_ORDER: ShipClass[] = [
 
 const SVG_HEAD = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round">';
 
-/** Line glyph per hull, drawn head-on so silhouettes stay distinguishable. */
-const ICONS: Record<ShipClass, string> = {
+/**
+ * Line glyph per hull, drawn head-on so silhouettes stay distinguishable.
+ * Exported because the fleet bar needs the SAME glyph the selection rail uses —
+ * a second set drawn to a different key would teach the player two vocabularies
+ * for one thing.
+ */
+export const SHIP_GLYPHS: Record<ShipClass, string> = {
   [ShipClass.Scout]: SVG_HEAD + '<path d="M12 4 L20 19 L12 15.5 L4 19 Z"/></svg>',
   [ShipClass.Interceptor]: SVG_HEAD + '<path d="M12 3 L21 19 L12 15 L3 19 Z"/><path d="M12 8 V15"/></svg>',
   [ShipClass.Bomber]: SVG_HEAD + '<path d="M12 4 L20 18 L12 16 L4 18 Z"/><path d="M8 18 V21 M16 18 V21"/></svg>',
@@ -727,6 +732,14 @@ export class Hud implements UiLayer {
     // regions so panel type never sits on raw nebula".)
     el('div', 'sf-edge', root);
 
+    // -- experiment attribution --------------------------------------------
+    // A quiet mark in the two dead corners of the layout: the top strip already
+    // ends before the ELAPSED clock, and the bottom-left below the production
+    // tab is empty at every supported size. Pointer-events stay off so neither
+    // can eat a click.
+    el('div', 'sf-mark sf-mark-t', root).textContent = 'E01.AI EXPERIMENT';
+    el('div', 'sf-mark sf-mark-b', root).textContent = 'e01.ai';
+
     // -- worldspace overlay sits under the chrome ---------------------------
     this.worldLayer = el('div', 'sf-world', root);
     // One canvas for every health pip in the frame. Created before the marker
@@ -936,7 +949,7 @@ export class Hud implements UiLayer {
     for (const cls of GROUP_ORDER) {
       const row = el('div', 'sf-grp hidden', list);
       const ico = el('div', 'sf-grp-ico', row);
-      ico.innerHTML = ICONS[cls];
+      ico.innerHTML = SHIP_GLYPHS[cls];
       const name = el('div', 'sf-grp-name', row);
       const n = el('div', 'sf-grp-n', row);
       const bar = new Bar(el('div', 'sf-bar sf-grp-bar', row));
