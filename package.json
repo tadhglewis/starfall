@@ -13,13 +13,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && cp LICENSE DEVSLISTENED.md dist/",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview --port 4173 --strictPort",
     "test": "vitest run",
     "shot": "node scripts/capture.mjs"
   },
   "dependencies": {
+    "@fontsource/jetbrains-mono": "^6.0.0",
+    "@fontsource/rajdhani": "^6.0.0",
     "three": "^0.185.1"
   },
   "devDependencies": {
